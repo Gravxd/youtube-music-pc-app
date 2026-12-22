@@ -42,8 +42,8 @@
 ## Get started
 
 1. **[Download YTM Desktop](https://github.com/Gravxd/youtube-music-pc-app/releases/latest/download/YTMDesktop-Setup.exe)** and run the installer. No admin prompt needed — it installs cleanly for your user account in seconds.
-2. **Walk through the 4-step Setup Wizard.** Sign in with Google, pick your audio output device, tune crossfade/normalization, and optionally install the Elgato Stream Deck plugin.
-3. **Hit play.** Fast cold starts, instant scrubbing, and automatic session memory — closing the app stops playback cleanly, and reopening brings back your last-played track, timestamp, and queue ready to resume.
+2. **Walk through the 4-step Setup Wizard.** Sign in with Google, personalize your local name & avatar, pick your audio output device, tune crossfade/normalization, and optionally install the Elgato Stream Deck plugin. The playback engine (`yt-dlp`) sets itself up automatically in the background on first launch using a pinned, SHA-256-verified release.
+3. **Hit play.** Instant cold starts, ~200 ms track launches, accurate scrubbing, and automatic session memory — closing the app stops playback cleanly, and reopening brings back your last-played track, timestamp, and queue ready to resume.
 
 > [!TIP]
 > Press **Ctrl + K** for the Command Palette, **Ctrl + T** / middle-click to open playlists or artists in a new tab, and **F** to enter Full-Screen Ambient Synced Lyrics.
@@ -77,13 +77,14 @@ Press **F** or click the album cover in the player bar for a full-screen listeni
   <img src="docs/screenshots/lyrics.png" alt="YTM Desktop full-screen Now Playing mode with blurred artwork backdrop and centered millisecond-synced lyrics" width="100%" />
 </p>
 
-### Multi-tab browsing & drag-and-drop playlists
+### Multi-tab browsing, playlist tools & Apple Music / Spotify import
 
 A clean, dark desktop interface built for real PC workflows — not a stretched mobile web view.
 
-- **Multi-tab browsing.** Keep multiple playlists, artists, and searches open side-by-side (`Ctrl + T`, `Ctrl + W`, `Ctrl + Tab`, middle-click any link or playlist to open in a new tab) with independent history and scroll position per tab.
-- **Drag-and-drop playlists.** Drag tracks onto any sidebar playlist to add them, or drag-to-reorder tracks inside your own editable playlists.
-- **Instant optimistic controls.** Likes, skips, and queue edits update immediately across both the UI and Stream Deck.
+- **Import & sync from Apple Music and Spotify.** Paste a shared `music.apple.com` or `open.spotify.com` playlist link, or drop an exported `.xml`, `.txt`, `.csv`, or `.m3u` file. YTM Desktop matches official studio audio (avoiding karaoke, covers, and remixes), lets you review matches with 1-click alternates, and supports optional **one-way background auto-sync** that adds new songs without ever touching songs you added in YouTube Music.
+- **Playlist sorting & duplicate cleaner.** Sort any playlist by playlist order, title, artist, album, or duration (saved per playlist), and scan full multi-page playlists to clean up duplicate tracks in one click.
+- **Multi-tab browsing & drag-and-drop.** Keep multiple playlists, artists, and searches open side-by-side (`Ctrl + T`, `Ctrl + W`, `Ctrl + Tab`, middle-click any link or playlist to open in a new tab), drag tracks onto sidebar playlists, or drag-to-reorder your editable playlists.
+- **Local display name & avatar presets.** Choose what the app calls you (defaulting cleanly to your first name) and pick your Google photo, initials, or 8 built-in gradient icon presets.
 
 ### Always-on-top Mini-Player & Elgato Stream Deck
 
@@ -112,7 +113,7 @@ Track your listening habits privately on your own PC — plus optional **Last.fm
 
 - **Windows DPAPI encryption.** Your Google session and Last.fm / ListenBrainz scrobbler tokens are encrypted using Windows `CryptProtectData` tied to your Windows user profile — never saved in plaintext JSON or SQLite, and never exposed to the UI layer.
 - **Isolated sign-in profile.** Google login runs in its own isolated WebView2 profile with a strict Content Security Policy (`withGlobalTauri: false`, no remote scripts or fonts) on the main app window.
-- **Hardened local API.** The Stream Deck localhost bridge (`127.0.0.1:47831`) requires a random 256-bit token and blocks all browser `Origin` headers to prevent CSRF or DNS rebinding. See [SECURITY.md](SECURITY.md) for the full breakdown.
+- **Supply-chain & local API hardening.** First-run `yt-dlp` bootstrap is pinned to an audited release with a hardcoded `SHA-256` digest, all GitHub downloads enforce HTTPS-only GitHub redirect pinning and `SHA-256` verification, managed binaries are integrity-checked before execution inside a minimal subprocess environment, and the Stream Deck localhost bridge (`127.0.0.1:47831`) requires a random 256-bit token while blocking browser `Origin` headers. See [SECURITY.md](SECURITY.md) for the full breakdown.
 
 ---
 
@@ -160,6 +161,9 @@ The app checks GitHub Releases automatically, verifies every update archive agai
 - Explore, Moods & Genres, and Charts
 - Instant search with autocomplete suggestions and filters (Songs, Albums, Artists, Playlists, Videos)
 - Full Library sync: Playlists, Liked Music, History, Create/Delete playlists, Add/Remove tracks, Instant optimistic Like/Dislike
+- Apple Music & Spotify playlist import (shared links + `.xml`, `.txt`, `.csv`, `.m3u` exports) with official-audio matching and optional one-way background auto-sync
+- Per-playlist sorting controls and full-playlist batched Duplicate Remover
+- Local profile personalization (custom display name + Google photo, initials, or 8 gradient icon presets)
 - Drag-and-drop tracks onto sidebar playlists to add, and drag-to-reorder inside user-owned editable playlists
 - Multi-tab browsing (`Ctrl + T`, `Ctrl + W`, `Ctrl + Tab`, middle-click to open/close) with independent history and scroll per tab
 - Recently Played tab in the right drawer & local Listening Stats / Recap view powered by SQLite

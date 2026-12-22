@@ -7,7 +7,11 @@ fn lrclib_http() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
-            .user_agent("YTMDesktop/0.1.0 (https://github.com/Gravxd/youtube-music-pc-app)")
+            .user_agent(concat!(
+                "YTMDesktop/",
+                env!("CARGO_PKG_VERSION"),
+                " (https://github.com/Gravxd/youtube-music-pc-app)"
+            ))
             .timeout(std::time::Duration::from_secs(8))
             .build()
             .expect("failed to build lrclib http client")

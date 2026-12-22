@@ -14,6 +14,41 @@ export interface ReleaseNotes {
 
 export const CHANGELOG: ReleaseNotes[] = [
   {
+    version: "0.3.0",
+    date: "Feature & Performance Update",
+    headline: "Apple Music & Spotify Import/Sync, Playlist Tools, Local Profiles & Instant Cold Starts",
+    changes: [
+      {
+        kind: "added",
+        text: "Apple Music & Spotify Playlist Import and One-Way Sync: paste a shared playlist link or drop an exported .xml / .txt / .csv / .m3u file, review official-audio matches with alternate picks, and optionally enable non-destructive background auto-sync.",
+      },
+      {
+        kind: "added",
+        text: "Playlist Sorting (playlist order, title, artist, album, duration — remembered per playlist) and one-click Duplicate Remover that scans full multi-page playlists and removes selected duplicates in batches.",
+      },
+      {
+        kind: "added",
+        text: "Local Profile Personalization: set a custom display name (defaulting cleanly to your Google first name, including hyphenated names) and pick between your Google photo, initials, or 8 gradient icon presets.",
+      },
+      {
+        kind: "improved",
+        text: "Much faster cold starts: eliminated Windows' ~2s loopback startup wait, added instant Frame-1 session preview from SQLite, and stale-while-revalidate caching for your profile, playlists, and Home feed.",
+      },
+      {
+        kind: "improved",
+        text: "Automatic first-launch playback engine setup (yt-dlp) pinned to an audited SHA-256 release, strict GitHub-only HTTPS redirect pinning, pre-execution integrity checks, and isolated subprocess execution.",
+      },
+      {
+        kind: "improved",
+        text: "Real-time 60fps synced lyrics with tighter timing, instant optimistic click-to-seek, and broader security & concurrency hardening across the audio engine, IPC, and Stream Deck plugin.",
+      },
+      {
+        kind: "fixed",
+        text: "Fixed lyrics click-to-seek jumping ahead when a previous track's duration leaked into lyrics lookup or matched a remix version, and ensured closing the window stops playback cleanly while keeping paused session memory on reopen.",
+      },
+    ],
+  },
+  {
     version: "0.2.0",
     date: "Major Feature Update",
     headline: "Setup Wizard, Crossfade & Gapless, Mini-Player, Multi-Tab Browsing, Ambient Lyrics & Scrobbling",
