@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="356" height="56" viewBox="0 0 356 56" fill="none">
+  <defs>
+    <linearGradient id="btnGrad" x1="0" y1="0" x2="356" y2="56" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF294D"/>
+      <stop offset="100%" stop-color="#E0002B"/>
+    </linearGradient>
+    <linearGradient id="strokeGrad" x1="0" y1="0" x2="0" y2="56" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF99AC" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#800018" stop-opacity="0.45"/>
+    </linearGradient>
+  </defs>
+  <rect x="1" y="1" width="354" height="54" rx="14" fill="url(#btnGrad)" stroke="url(#strokeGrad)" stroke-width="1.5"/>
+  <g transform="translate(30, 16)" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M12 3v12"/>
+    <path d="M7 10l5 5 5-5"/>
+    <path d="M4 19h16"/>
+  </g>
+  <text x="66" y="34" fill="#FFFFFF" font-family="Segoe UI, Inter, -apple-system, BlinkMacSystemFont, sans-serif" font-size="16" font-weight="700" letter-spacing="-0.2">
+    Download YTM Desktop (Windows 11)
+  </text>
+</svg>

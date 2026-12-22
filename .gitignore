@@ -1,0 +1,12 @@
+/target
+/apps/ui/node_modules
+/apps/ui/dist
+/apps/ui/src-tauri/gen
+/release-out
+/release-stage
+latest.json
+*.zip
+*.log
+*.tmp
+.DS_Store
+Thumbs.db

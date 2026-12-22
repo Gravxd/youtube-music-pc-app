@@ -1,0 +1,35 @@
+name: Bug Report
+description: Report something that isn't working properly
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Fill out what you can below so it's easy to reproduce and fix.
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: Describe the issue and what you expected to happen instead.
+      placeholder: e.g. Clicked play on a playlist track and playback stayed buffering...
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: App version
+      description: Shown in Settings → Updates & About.
+      placeholder: e.g. 0.1.0
+    validations:
+      required: true
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: Screenshots or logs (optional)
+      description: You can drag & drop screenshots here, or share relevant lines from the logs folder (please remove any personal details first).
+    validations:
+      required: false

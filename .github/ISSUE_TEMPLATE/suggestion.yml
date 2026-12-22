@@ -1,0 +1,26 @@
+name: Feature Suggestion
+description: Suggest a new feature or improvement
+title: "[Suggestion]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Got an idea to make YTM Desktop even better? Share it below! If someone already suggested it, drop a 👍 on their issue instead.
+
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would you like to see?
+      description: Describe your idea in plain words.
+      placeholder: e.g. Multi-tab browsing, mini-player mode, or custom EQ presets...
+    validations:
+      required: true
+
+  - type: textarea
+    id: details
+    attributes:
+      label: Extra details or examples (optional)
+      description: Any screenshots, links, or notes on how you'd use it.
+    validations:
+      required: false
