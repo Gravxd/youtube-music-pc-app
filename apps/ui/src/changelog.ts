@@ -14,6 +14,21 @@ export interface ReleaseNotes {
 
 export const CHANGELOG: ReleaseNotes[] = [
   {
+    version: "0.3.1",
+    date: "Bug Fix Update",
+    headline: "Instant Imported Playlists & Clean Playlist Pagination",
+    changes: [
+      {
+        kind: "fixed",
+        text: "Newly imported Apple Music & Spotify playlists now open immediately with all tracks populated and appear on the sidebar right away instead of showing a transient empty page while YouTube finishes indexing.",
+      },
+      {
+        kind: "fixed",
+        text: "Fixed \"Load more tracks\" showing on short playlists and loading YouTube Music's recommended Suggestions shelf with duplicated songs; pagination is now strictly scoped to actual playlist tracks.",
+      },
+    ],
+  },
+  {
     version: "0.3.0",
     date: "Feature & Performance Update",
     headline: "Apple Music & Spotify Import/Sync, Playlist Tools, Local Profiles & Instant Cold Starts",
