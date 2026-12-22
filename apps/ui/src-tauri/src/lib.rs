@@ -656,7 +656,7 @@ async fn get_library_playlists(
                 return;
             };
             for bid in to_prewarm {
-                let key = format!("playlist:{bid}");
+                let key = format!("playlist:v2:{bid}");
                 let already_fresh = AppDb::open()
                     .ok()
                     .and_then(|db| db.get_cache_json(&key, 600))
@@ -709,7 +709,7 @@ async fn get_history() -> Result<Vec<Track>, String> {
 
 #[tauri::command]
 async fn get_playlist(browse_id: String, force_refresh: Option<bool>) -> Result<PlaylistDetail, String> {
-    let cache_key = format!("playlist:{browse_id}");
+    let cache_key = format!("playlist:v2:{browse_id}");
     if !force_refresh.unwrap_or(false) {
         if let Ok(db) = AppDb::open() {
             // Stale-while-revalidate: serve cached playlist instantly (<5ms) up to 24h old
@@ -1556,7 +1556,7 @@ async fn commit_import_playlist(
     if let Some(ref detail) = hydrated_detail {
         if let Ok(db) = AppDb::open() {
             if let Ok(raw) = serde_json::to_string(detail) {
-                let _ = db.set_cache_json(&format!("playlist:{browse_id}"), &raw);
+                let _ = db.set_cache_json(&format!("playlist:v2:{browse_id}"), &raw);
             }
         }
     }

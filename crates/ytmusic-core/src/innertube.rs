@@ -408,16 +408,7 @@ impl InnerTubeClient {
         let resp = self
             .post_endpoint("browse", json!({ "continuation": continuation }))
             .await?;
-        let mut tracks = Vec::new();
-        let mut items = Vec::new();
-        collect_by_key(&resp, "musicResponsiveListItemRenderer", &mut items);
-        for item in items {
-            if let Some(t) = parse_responsive_track(item, playlist_id) {
-                tracks.push(t);
-            }
-        }
-        let next = find_continuation_token(&resp);
-        Ok((tracks, next))
+        Ok(parse_playlist_continuation_response(&resp, playlist_id))
     }
 
     pub async fn get_artist(&self, browse_id: &str) -> Result<ArtistDetail> {
@@ -1386,7 +1377,7 @@ fn parse_home_feed(resp: &Value) -> HomeFeed {
         }
     }
 
-    let continuation = find_continuation_token(resp);
+    let continuation = find_section_continuation_token(resp);
     HomeFeed {
         moods,
         shelves,
@@ -1799,11 +1790,28 @@ fn parse_playlist_detail(resp: &Value, browse_id: &str) -> PlaylistDetail {
     let duration_text = parts.get(1).filter(|s| !s.is_empty()).map(|s| s.to_string());
 
     let mut tracks = Vec::new();
-    let mut list_items = Vec::new();
-    collect_by_key(resp, "musicResponsiveListItemRenderer", &mut list_items);
-    for item in list_items {
-        if let Some(t) = parse_responsive_track(item, Some(&id)) {
-            tracks.push(t);
+    // Scope track extraction strictly to the playlist/album shelf so inline "Suggestions"
+    // or related carousels on the same page are never mixed into the playlist's tracks.
+    let shelf = find_key(resp, "musicPlaylistShelfRenderer")
+        .or_else(|| find_key(resp, "musicShelfRenderer"));
+    if let Some(contents) = shelf
+        .and_then(|s| s.get("contents"))
+        .and_then(|c| c.as_array())
+    {
+        for entry in contents {
+            if let Some(item) = entry.get("musicResponsiveListItemRenderer") {
+                if let Some(t) = parse_responsive_track(item, Some(&id)) {
+                    tracks.push(t);
+                }
+            }
+        }
+    } else if let Some(s) = shelf {
+        let mut list_items = Vec::new();
+        collect_by_key(s, "musicResponsiveListItemRenderer", &mut list_items);
+        for item in list_items {
+            if let Some(t) = parse_responsive_track(item, Some(&id)) {
+                tracks.push(t);
+            }
         }
     }
 
@@ -1830,7 +1838,7 @@ fn parse_playlist_detail(resp: &Value, browse_id: &str) -> PlaylistDetail {
         is_album,
         is_editable,
         tracks,
-        continuation: find_continuation_token(resp),
+        continuation: find_playlist_continuation_token(resp),
     }
 }
 
@@ -2059,26 +2067,136 @@ fn extract_best_thumbnail(val: &Value) -> Option<String> {
         })
 }
 
-fn find_continuation_token(val: &Value) -> Option<String> {
-    // Playlist & continuation responses return tokens inside continuationItemRenderer
-    // (preferring the playlist shelf / appended actions over unrelated sidebar sections).
-    let preferred_roots = [
-        find_key(val, "musicPlaylistShelfRenderer"),
-        val.get("onResponseReceivedActions"),
-        Some(val),
-    ];
-    for root in preferred_roots.into_iter().flatten() {
-        if let Some(token) = find_key(root, "continuationItemRenderer")
-            .and_then(|c| c.pointer("/continuationEndpoint/continuationCommand/token"))
-            .and_then(|v| v.as_str())
-        {
-            return Some(token.to_string());
-        }
+fn find_section_continuation_token(val: &Value) -> Option<String> {
+    if let Some(token) = find_key(val, "continuationItemRenderer")
+        .and_then(|c| c.pointer("/continuationEndpoint/continuationCommand/token"))
+        .and_then(|v| v.as_str())
+    {
+        return Some(token.to_string());
     }
     find_key(val, "nextContinuationData")
         .and_then(|d| d.get("continuation"))
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
+}
+
+fn extract_continuation_token_from_node(node: &Value) -> Option<String> {
+    if let Some(token) = node
+        .get("continuationItemRenderer")
+        .and_then(|c| c.pointer("/continuationEndpoint/continuationCommand/token"))
+        .and_then(|v| v.as_str())
+    {
+        return Some(token.to_string());
+    }
+    node.get("nextContinuationData")
+        .and_then(|d| d.get("continuation"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+}
+
+/// Extracts a continuation token ONLY from the playlist shelf itself (`musicPlaylistShelfRenderer`
+/// or `musicPlaylistShelfContinuation` or `appendContinuationItemsAction`).
+/// Never falls back to the outer `sectionListRenderer`, whose continuation loads YouTube Music's
+/// "Suggestions / Recommended songs" shelf instead of more tracks from the playlist.
+fn find_playlist_continuation_token(val: &Value) -> Option<String> {
+    // 1. Initial playlist browse response: look strictly inside `musicPlaylistShelfRenderer`
+    if let Some(shelf) = find_key(val, "musicPlaylistShelfRenderer") {
+        if let Some(contents) = shelf.get("contents").and_then(|c| c.as_array()) {
+            for item in contents {
+                if let Some(tok) = extract_continuation_token_from_node(item) {
+                    return Some(tok);
+                }
+            }
+        }
+        if let Some(conts) = shelf.get("continuations").and_then(|c| c.as_array()) {
+            for c in conts {
+                if let Some(tok) = extract_continuation_token_from_node(c) {
+                    return Some(tok);
+                }
+            }
+        }
+        return None;
+    }
+
+    // 2. Modern continuation response (`onResponseReceivedActions[].appendContinuationItemsAction`)
+    if let Some(actions) = val.get("onResponseReceivedActions").and_then(|a| a.as_array()) {
+        for action in actions {
+            if let Some(items) = action
+                .pointer("/appendContinuationItemsAction/continuationItems")
+                .and_then(|c| c.as_array())
+            {
+                for item in items {
+                    if let Some(tok) = extract_continuation_token_from_node(item) {
+                        return Some(tok);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Classic continuation response (`continuationContents.musicPlaylistShelfContinuation`)
+    if let Some(cont) = val.pointer("/continuationContents/musicPlaylistShelfContinuation") {
+        if let Some(contents) = cont.get("contents").and_then(|c| c.as_array()) {
+            for item in contents {
+                if let Some(tok) = extract_continuation_token_from_node(item) {
+                    return Some(tok);
+                }
+            }
+        }
+        if let Some(conts) = cont.get("continuations").and_then(|c| c.as_array()) {
+            for c in conts {
+                if let Some(tok) = extract_continuation_token_from_node(c) {
+                    return Some(tok);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn parse_playlist_continuation_response(
+    resp: &Value,
+    playlist_id: Option<&str>,
+) -> (Vec<Track>, Option<String>) {
+    let mut tracks = Vec::new();
+
+    // 1. Modern playlist continuation (`appendContinuationItemsAction.continuationItems`)
+    if let Some(actions) = resp.get("onResponseReceivedActions").and_then(|a| a.as_array()) {
+        for action in actions {
+            if let Some(items) = action
+                .pointer("/appendContinuationItemsAction/continuationItems")
+                .and_then(|c| c.as_array())
+            {
+                for entry in items {
+                    if let Some(item) = entry.get("musicResponsiveListItemRenderer") {
+                        if let Some(t) = parse_responsive_track(item, playlist_id) {
+                            tracks.push(t);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Classic playlist continuation (`continuationContents.musicPlaylistShelfContinuation.contents`)
+    if tracks.is_empty() {
+        if let Some(contents) = resp
+            .pointer("/continuationContents/musicPlaylistShelfContinuation/contents")
+            .and_then(|c| c.as_array())
+        {
+            for entry in contents {
+                if let Some(item) = entry.get("musicResponsiveListItemRenderer") {
+                    if let Some(t) = parse_responsive_track(item, playlist_id) {
+                        tracks.push(t);
+                    }
+                }
+            }
+        }
+    }
+
+    let next = find_playlist_continuation_token(resp);
+    (tracks, next)
 }
 
 fn find_key<'a>(val: &'a Value, key: &str) -> Option<&'a Value> {
@@ -2160,9 +2278,47 @@ mod tests {
             }
         });
         assert_eq!(
-            find_continuation_token(&resp).as_deref(),
+            find_playlist_continuation_token(&resp).as_deref(),
             Some("PLAYLIST_PAGE_2")
         );
+    }
+
+    #[test]
+    fn ignores_section_list_suggestions_continuation_on_short_playlist() {
+        let short_playlist_resp = json!({
+            "contents": {
+                "twoColumnBrowseResultsRenderer": {
+                    "secondaryContents": {
+                        "sectionListRenderer": {
+                            "contents": [
+                                {
+                                    "musicPlaylistShelfRenderer": {
+                                        "contents": [
+                                            { "musicResponsiveListItemRenderer": {} }
+                                        ]
+                                    }
+                                },
+                                {
+                                    "continuationItemRenderer": {
+                                        "continuationEndpoint": {
+                                            "continuationCommand": {
+                                                "token": "SUGGESTIONS_SHELF_TOKEN"
+                                            }
+                                        }
+                                    }
+                                }
+                            ],
+                            "continuations": [
+                                {
+                                    "nextContinuationData": { "continuation": "SUGGESTIONS_LEGACY" }
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+        assert_eq!(find_playlist_continuation_token(&short_playlist_resp), None);
     }
 
     #[test]
