@@ -12,6 +12,7 @@ use url::Url;
 use ytmusic_core::cache_dir;
 use ytmusic_core::ipc::{DaemonCommand, DAEMON_IPC_ADDR, IPC_TOKEN_HEADER};
 use ytmusic_core::secrets::read_ipc_token;
+use ytmusic_core::ytdlp::github_only_redirect_policy;
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const GITHUB_REPO_URL: &str = "https://github.com/Gravxd/youtube-music-pc-app";
@@ -167,6 +168,7 @@ impl UpdaterManager {
 
             let manifest_client = match reqwest::Client::builder()
                 .user_agent(format!("YTMDesktop/{CURRENT_VERSION}"))
+                .redirect(github_only_redirect_policy())
                 .connect_timeout(std::time::Duration::from_secs(10))
                 .timeout(std::time::Duration::from_secs(15))
                 .build()
@@ -311,6 +313,7 @@ impl UpdaterManager {
             // so slower connections never abort large zip downloads.
             let download_client = match reqwest::Client::builder()
                 .user_agent(format!("YTMDesktop/{CURRENT_VERSION}"))
+                .redirect(github_only_redirect_policy())
                 .connect_timeout(std::time::Duration::from_secs(15))
                 .read_timeout(std::time::Duration::from_secs(30))
                 .build()

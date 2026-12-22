@@ -14,7 +14,10 @@ use ytmusic_core::db::AppDb;
 use ytmusic_core::innertube::InnerTubeClient;
 use ytmusic_core::models::{is_valid_video_id, AudioQuality, StreamInfo};
 use ytmusic_core::secrets::secure_remove_file;
-use ytmusic_core::ytdlp::{ensure_ytdlp_installed, find_ytdlp_path};
+use ytmusic_core::ytdlp::{
+    apply_restricted_env_tokio, ensure_ytdlp_installed, find_ytdlp_path,
+    verify_managed_ytdlp_integrity,
+};
 use ytmusic_core::audio_cache_dir;
 
 #[cfg(windows)]
@@ -662,9 +665,13 @@ async fn download_via_ytdlp(
         None
     };
 
+    verify_managed_ytdlp_integrity(ytdlp)?;
+
     let mut cmd = tokio::process::Command::new(ytdlp);
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
+    apply_restricted_env_tokio(&mut cmd);
+    cmd.current_dir(audio_cache_dir());
     cmd.kill_on_drop(true);
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
