@@ -18,7 +18,9 @@ use ytmusic_core::importer::{
     ExternalPlaylist, ExternalTrack, MatchedImportTrack, PlaylistSyncLink,
 };
 use ytmusic_core::innertube::InnerTubeClient;
-use ytmusic_core::ipc::{DaemonCommand, DAEMON_IPC_ADDR, IPC_TOKEN_HEADER};
+use ytmusic_core::ipc::{
+    is_daemon_process_running, DaemonCommand, DAEMON_IPC_ADDR, IPC_TOKEN_HEADER,
+};
 use ytmusic_core::logging::init_logging;
 use ytmusic_core::models::{
     AccountInfo, ArtistDetail, AudioDeviceInfo, HistoryEntry, HomeFeed, HomeShelf, LikeStatus,
@@ -101,10 +103,15 @@ pub async fn send_daemon_cmd_internal(cmd: DaemonCommand) -> Result<PlayerSnapsh
 }
 
 async fn fetch_daemon_status() -> Option<PlayerSnapshot> {
+    // Avoid Windows' ~2s loopback TCP SYN-retry stall when the daemon hasn't launched yet
+    if !is_daemon_process_running() {
+        return None;
+    }
     let token = read_ipc_token()?;
     let resp = ipc_client()
         .get(format!("http://{DAEMON_IPC_ADDR}/status"))
         .header(IPC_TOKEN_HEADER, token)
+        .timeout(std::time::Duration::from_millis(800))
         .send()
         .await
         .ok()?;
@@ -112,6 +119,56 @@ async fn fetch_daemon_status() -> Option<PlayerSnapshot> {
         return None;
     }
     resp.json::<PlayerSnapshot>().await.ok()
+}
+
+/// Builds an instant (<1 ms) paused PlayerSnapshot from SQLite session memory so the
+/// last-played song, artwork, duration, and position render on Frame 1 before the daemon finishes booting.
+fn build_instant_cached_snapshot() -> PlayerSnapshot {
+    let cfg = AppConfig::load_or_default().unwrap_or_default();
+    let mut snap = PlayerSnapshot {
+        daemon_running: false,
+        volume: cfg.volume,
+        muted: cfg.muted,
+        autoplay: cfg.autoplay_radio,
+        playback_speed: cfg.playback_speed.clamp(0.5, 2.0),
+        ..Default::default()
+    };
+    if !cfg.resume_last_session {
+        return snap;
+    }
+    if let Some(saved) = AppDb::open().ok().and_then(|db| db.load_session_state()) {
+        if !saved.queue.is_empty() {
+            let idx = saved
+                .index
+                .filter(|&i| i < saved.queue.len())
+                .unwrap_or(0);
+            let track = saved.queue[idx].clone();
+            let track_dur = track.duration_secs.map(|d| d as f64).unwrap_or(0.0);
+            let dur = if saved.duration_secs.is_finite() && saved.duration_secs > 0.5 {
+                saved.duration_secs
+            } else {
+                track_dur
+            };
+            let pos = if saved.position_secs.is_finite() && saved.position_secs > 0.0 {
+                if dur > 0.0 {
+                    saved.position_secs.min((dur - 1.0).max(0.0))
+                } else {
+                    saved.position_secs
+                }
+            } else {
+                0.0
+            };
+            snap.current_track = Some(track);
+            snap.queue_index = Some(idx);
+            snap.queue = saved.queue;
+            snap.position_secs = pos;
+            snap.duration_secs = dur;
+            snap.shuffle = saved.shuffle;
+            snap.repeat = saved.repeat;
+            snap.autoplay = saved.autoplay;
+        }
+    }
+    snap
 }
 
 fn find_daemon_executable() -> Option<PathBuf> {
@@ -145,22 +202,21 @@ fn find_daemon_executable() -> Option<PathBuf> {
 
 fn ensure_daemon_running() {
     let _ = load_or_create_ipc_token();
-    tauri::async_runtime::spawn(async {
-        if fetch_daemon_status().await.is_some() {
-            return;
+    // Instant (<0.05 ms) OS mutex check avoids Windows' 2s loopback ConnectionRefused stall
+    if is_daemon_process_running() {
+        return;
+    }
+    if let Some(bin) = find_daemon_executable() {
+        info!("Starting ytmusic-background daemon from {:?}", bin);
+        let mut cmd = Command::new(bin);
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        if let Err(e) = cmd.spawn() {
+            warn!("Could not spawn ytmusic-background: {e}");
         }
-        if let Some(bin) = find_daemon_executable() {
-            info!("Starting ytmusic-background daemon from {:?}", bin);
-            let mut cmd = Command::new(bin);
-            #[cfg(windows)]
-            cmd.creation_flags(CREATE_NO_WINDOW);
-            if let Err(e) = cmd.spawn() {
-                warn!("Could not spawn ytmusic-background: {e}");
-            }
-        } else {
-            warn!("ytmusic-background binary not found next to UI executable");
-        }
-    });
+    } else {
+        warn!("ytmusic-background binary not found next to UI executable");
+    }
 }
 
 fn start_daemon_sse_bridge(app: AppHandle) {
@@ -168,10 +224,27 @@ fn start_daemon_sse_bridge(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let client = reqwest::Client::builder().build().unwrap_or_default();
         let mut consecutive_failures: u32 = 0;
+        let mut ever_connected = false;
 
         loop {
+            // While the daemon is still booting, wait in fast 50ms increments instead of hitting
+            // Windows' 2s TCP ConnectionRefused timeout.
+            if !is_daemon_process_running() {
+                if ever_connected {
+                    consecutive_failures = consecutive_failures.saturating_add(1);
+                    let _ = app_snap.emit("daemon-snapshot", PlayerSnapshot::default());
+                    if consecutive_failures == 3 || consecutive_failures.is_multiple_of(15) {
+                        ensure_daemon_running();
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                } else {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                continue;
+            }
+
             let Some(token) = read_ipc_token().or_else(|| load_or_create_ipc_token().ok()) else {
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
                 continue;
             };
             let req = client
@@ -183,6 +256,7 @@ fn start_daemon_sse_bridge(app: AppHandle) {
             match req {
                 Ok(resp) if resp.status().is_success() => {
                     consecutive_failures = 0;
+                    ever_connected = true;
                     let mut stream = resp.bytes_stream();
                     // Buffer raw bytes until '\n' so multi-byte UTF-8 characters split across
                     // TCP chunks are never corrupted into replacement characters.
@@ -228,13 +302,16 @@ fn start_daemon_sse_bridge(app: AppHandle) {
                 }
                 _ => {
                     consecutive_failures = consecutive_failures.saturating_add(1);
-                    let _ = app_snap.emit("daemon-snapshot", PlayerSnapshot::default());
-                    if consecutive_failures == 3 || consecutive_failures.is_multiple_of(10) {
+                    if ever_connected {
+                        let _ = app_snap.emit("daemon-snapshot", PlayerSnapshot::default());
+                    }
+                    if consecutive_failures == 5 || consecutive_failures.is_multiple_of(15) {
                         ensure_daemon_running();
                     }
                 }
             }
-            tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+            let retry_ms = if ever_connected { 600 } else { 80 };
+            tokio::time::sleep(std::time::Duration::from_millis(retry_ms)).await;
         }
     });
 
@@ -242,8 +319,12 @@ fn start_daemon_sse_bridge(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let client = reqwest::Client::builder().build().unwrap_or_default();
         loop {
+            if !is_daemon_process_running() {
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                continue;
+            }
             let Some(token) = read_ipc_token().or_else(|| load_or_create_ipc_token().ok()) else {
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                 continue;
             };
             let req = client
@@ -283,7 +364,13 @@ fn start_daemon_sse_bridge(app: AppHandle) {
 
 #[tauri::command]
 async fn get_player_snapshot() -> Result<PlayerSnapshot, String> {
-    Ok(fetch_daemon_status().await.unwrap_or_default())
+    if let Some(live) = fetch_daemon_status().await {
+        return Ok(live);
+    }
+    // Instant (<1 ms) SQLite fallback while daemon finishes its ~100ms cold boot
+    Ok(tokio::task::spawn_blocking(build_instant_cached_snapshot)
+        .await
+        .unwrap_or_default())
 }
 
 #[tauri::command]
@@ -308,23 +395,72 @@ async fn start_google_login(app: AppHandle) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
-async fn get_account_info(app: AppHandle) -> Result<AccountInfo, String> {
+async fn fetch_and_cache_account_info(app: &AppHandle) -> Result<AccountInfo, String> {
     let client = build_innertube()?;
     if client.is_authenticated() {
         if let Ok(info) = client.get_account_info().await {
             if info.signed_in {
+                if let Ok(db) = AppDb::open() {
+                    if let Ok(raw) = serde_json::to_string(&info) {
+                        let _ = db.set_cache_json("account:info", &raw);
+                    }
+                }
                 return Ok(info);
             }
         }
     }
     // If cookies rotated/expired while app was closed, silently refresh from isolated auth_profile
-    if let Ok(refreshed) = auth_window::silent_refresh_cookies(&app).await {
+    if let Ok(refreshed) = auth_window::silent_refresh_cookies(app).await {
         if refreshed.signed_in {
+            if let Ok(db) = AppDb::open() {
+                if let Ok(raw) = serde_json::to_string(&refreshed) {
+                    let _ = db.set_cache_json("account:info", &raw);
+                }
+            }
             return Ok(refreshed);
         }
     }
     Ok(AccountInfo::default())
+}
+
+#[tauri::command]
+async fn get_account_info(app: AppHandle) -> Result<AccountInfo, String> {
+    let client = build_innertube()?;
+    // Instant (<1 ms) cached account on cold boot when vault is present, with background verification
+    if client.is_authenticated() {
+        if let Ok(db) = AppDb::open() {
+            if let Some((raw, age)) = db.get_cache_json_with_age("account:info", 86_400 * 7) {
+                if let Ok(cached) = serde_json::from_str::<AccountInfo>(&raw) {
+                    if cached.signed_in {
+                        if age > 300 {
+                            let app_bg = app.clone();
+                            let prev_key = (
+                                cached.signed_in,
+                                cached.name.clone(),
+                                cached.avatar_url.clone(),
+                                cached.is_premium,
+                            );
+                            tauri::async_runtime::spawn(async move {
+                                if let Ok(fresh) = fetch_and_cache_account_info(&app_bg).await {
+                                    let next_key = (
+                                        fresh.signed_in,
+                                        fresh.name.clone(),
+                                        fresh.avatar_url.clone(),
+                                        fresh.is_premium,
+                                    );
+                                    if next_key != prev_key {
+                                        let _ = app_bg.emit("auth-changed", fresh);
+                                    }
+                                }
+                            });
+                        }
+                        return Ok(cached);
+                    }
+                }
+            }
+        }
+    }
+    fetch_and_cache_account_info(&app).await
 }
 
 #[tauri::command]
@@ -379,8 +515,25 @@ async fn get_home(params: Option<String>, force_refresh: Option<bool>) -> Result
     let cache_key = format!("home:{}", params.as_deref().unwrap_or("default"));
     if !force_refresh.unwrap_or(false) {
         if let Ok(db) = AppDb::open() {
-            if let Some(raw) = db.get_cache_json(&cache_key, 300) {
+            if let Some((raw, age)) = db.get_cache_json_with_age(&cache_key, 86_400 * 7) {
                 if let Ok(parsed) = serde_json::from_str::<HomeFeed>(&raw) {
+                    // Stale-while-revalidate: return cached Home immediately and refresh quietly in background
+                    if age > 300 {
+                        let key_bg = cache_key.clone();
+                        let params_bg = params.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Ok(client) = build_innertube() {
+                                if let Ok(feed) = client.get_home(params_bg.as_deref(), None).await
+                                {
+                                    if let Ok(db) = AppDb::open() {
+                                        if let Ok(raw) = serde_json::to_string(&feed) {
+                                            let _ = db.set_cache_json(&key_bg, &raw);
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    }
                     return Ok(parsed);
                 }
             }
@@ -436,9 +589,30 @@ async fn get_library_playlists(
 ) -> Result<Vec<PlaylistSummary>, String> {
     if !force_refresh.unwrap_or(false) {
         if let Ok(db) = AppDb::open() {
-            if let Some(raw) = db.get_cache_json("library:playlists", 180) {
+            if let Some((raw, age)) = db.get_cache_json_with_age("library:playlists", 86_400 * 7) {
                 if let Ok(parsed) = serde_json::from_str::<Vec<PlaylistSummary>>(&raw) {
                     if !parsed.is_empty() {
+                        // Return cached playlists in <1 ms on cold boot and refresh silently if stale
+                        if age > 180 {
+                            let app_bg = app.clone();
+                            tauri::async_runtime::spawn(async move {
+                                if let Ok(client) = build_innertube() {
+                                    if let Ok(fresh) = client.get_library_playlists().await {
+                                        if !fresh.is_empty() {
+                                            if let Ok(db) = AppDb::open() {
+                                                if let Ok(new_raw) = serde_json::to_string(&fresh) {
+                                                    let _ = db.set_cache_json(
+                                                        "library:playlists",
+                                                        &new_raw,
+                                                    );
+                                                }
+                                            }
+                                            let _ = app_bg.emit("playlists-updated", fresh);
+                                        }
+                                    }
+                                }
+                            });
+                        }
                         return Ok(parsed);
                     }
                 }
@@ -1711,6 +1885,8 @@ pub fn run() {
             }
         }))
         .setup(|app| {
+            // Spawn background daemon immediately (<0.05 ms mutex check) so it boots in parallel with WebView2
+            ensure_daemon_running();
             // Restore previous window size/position if valid on a connected monitor,
             // otherwise scale comfortably to the active monitor (Spotify-style desktop footprint).
             if let Some(win) = app.get_webview_window("main") {
@@ -1770,7 +1946,6 @@ pub fn run() {
                     }
                 }
             });
-            ensure_daemon_running();
             start_daemon_sse_bridge(app.handle().clone());
             // Auto-bootstrap yt-dlp on first launch so brand-new installs play music immediately
             let app_ytdlp = app.handle().clone();

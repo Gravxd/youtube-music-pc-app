@@ -116,14 +116,20 @@ impl AppDb {
     }
 
     pub fn get_cache_json(&self, key: &str, max_age_secs: i64) -> Option<String> {
+        self.get_cache_json_with_age(key, max_age_secs)
+            .map(|(json, _)| json)
+    }
+
+    pub fn get_cache_json_with_age(&self, key: &str, max_age_secs: i64) -> Option<(String, i64)> {
         let now = Utc::now().timestamp();
         self.with_conn(|conn| {
             let mut stmt =
                 conn.prepare_cached("SELECT json, updated_at FROM kv_cache WHERE key = ?1")?;
             let row: (String, i64) =
                 stmt.query_row(params![key], |r| Ok((r.get(0)?, r.get(1)?)))?;
-            Ok(if now - row.1 <= max_age_secs {
-                Some(row.0)
+            let age = now.saturating_sub(row.1);
+            Ok(if age <= max_age_secs {
+                Some((row.0, age))
             } else {
                 None
             })

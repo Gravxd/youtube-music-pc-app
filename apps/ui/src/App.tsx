@@ -205,8 +205,12 @@ export default function App() {
 
   const applySnapshot = useCallback((next: PlayerSnapshot) => {
     setSnapshot((prev) => {
-      // Preserve last known settings if daemon temporarily drops offline
+      // Allow instant SQLite cold-boot preview to populate PlayerBar before daemon connects
       if (!next.daemon_running) {
+        if (!prev.current_track && next.current_track) {
+          positionStore.syncFromSnapshot(next);
+          return next;
+        }
         return { ...prev, daemon_running: false, is_playing: false, is_buffering: false };
       }
       // Reject stale out-of-order snapshots (allow reset when daemon restarts at low revision)
@@ -417,14 +421,14 @@ export default function App() {
       const el = document.getElementById("boot-splash");
       if (!el || el.classList.contains("boot-splash-hide")) return;
       const elapsed = performance.now() - bootStartedAt;
-      const wait = Math.max(0, 260 - elapsed);
+      const wait = Math.max(0, 60 - elapsed);
       window.setTimeout(() => {
         el.classList.add("boot-splash-hide");
-        window.setTimeout(() => el.remove(), 280);
+        window.setTimeout(() => el.remove(), 160);
       }, wait);
     };
 
-    const splashCeiling = window.setTimeout(dismissBootSplash, 950);
+    const splashCeiling = window.setTimeout(dismissBootSplash, 500);
 
     Promise.allSettled([
       api.getConfig().then(setConfig),
@@ -508,6 +512,11 @@ export default function App() {
       setPlaylistRefreshSeq((s) => s + 1);
       void refreshPlaylists(true);
     });
+    const unlistenPlaylistsUpdated = listen<PlaylistSummary[]>("playlists-updated", (ev) => {
+      if (Array.isArray(ev.payload) && ev.payload.length > 0) {
+        setPlaylists(ev.payload);
+      }
+    });
 
     return () => {
       unlistenSnap.then((u) => u()).catch(() => {});
@@ -516,6 +525,7 @@ export default function App() {
       unlistenAuth.then((u) => u()).catch(() => {});
       unlistenAuthErr.then((u) => u()).catch(() => {});
       unlistenAutoSync.then((u) => u()).catch(() => {});
+      unlistenPlaylistsUpdated.then((u) => u()).catch(() => {});
     };
   }, [applySnapshot, notify, refreshPlaylists]);
 

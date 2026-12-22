@@ -5,6 +5,32 @@ pub const DAEMON_IPC_HOST: &str = "127.0.0.1";
 pub const DAEMON_IPC_PORT: u16 = 47831;
 pub const DAEMON_IPC_ADDR: &str = "127.0.0.1:47831";
 pub const IPC_TOKEN_HEADER: &str = "X-YTMV2-Token";
+pub const DAEMON_MUTEX_NAME: &str = "Local\\GravYTMDesktopDaemonInstance";
+
+/// Fast (<0.05 ms) OS-level check for whether the background daemon process is running,
+/// avoiding Windows' ~2000 ms loopback TCP SYN-retry delay on an unbound port.
+#[cfg(windows)]
+pub fn is_daemon_process_running() -> bool {
+    use windows::core::w;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_ACCESS_RIGHTS};
+
+    const SYNCHRONIZE: SYNCHRONIZATION_ACCESS_RIGHTS = SYNCHRONIZATION_ACCESS_RIGHTS(0x0010_0000);
+    unsafe {
+        match OpenMutexW(SYNCHRONIZE, false, w!("Local\\GravYTMDesktopDaemonInstance")) {
+            Ok(handle) => {
+                let _ = CloseHandle(handle);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn is_daemon_process_running() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
