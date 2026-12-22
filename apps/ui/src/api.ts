@@ -6,15 +6,20 @@ import type {
   AudioDeviceInfo,
   CacheStats,
   DaemonCommand,
+  ExternalPlaylist,
+  ExternalTrack,
   HistoryEntry,
   HomeFeed,
   HomeShelf,
+  ImportCommitResult,
   LikeStatus,
   ListeningStats,
   LyricsResult,
+  MatchedImportTrack,
   PlayerSnapshot,
   PlaylistDetail,
   PlaylistSummary,
+  PlaylistSyncLink,
   ScrobblerStatus,
   SearchResults,
   ShelfItem,
@@ -109,6 +114,46 @@ export const api = {
       setVideoId,
       successorSetVideoId,
     }),
+  parseImportPlaylistUrl: (url: string) =>
+    invoke<ExternalPlaylist>("parse_import_playlist_url", { url }),
+  parseImportPlaylistFile: (fileName: string, content: string) =>
+    invoke<ExternalPlaylist>("parse_import_playlist_file", { fileName, content }),
+  cancelImportMatch: (requestId?: string) =>
+    invoke<void>("cancel_import_match", { requestId: requestId ?? null }),
+  matchImportTracks: (
+    tracks: ExternalTrack[],
+    targetPlaylistId: string | null,
+    requestId: string
+  ) =>
+    invoke<MatchedImportTrack[]>("match_import_tracks", {
+      tracks,
+      targetPlaylistId,
+      requestId,
+    }),
+  commitImportPlaylist: (args: {
+    targetPlaylistId: string | null;
+    title: string;
+    description: string;
+    privacy: string;
+    videoIds: string[];
+    sourceKind?: string | null;
+    sourceUrl?: string | null;
+    sourceTitle?: string | null;
+  }) =>
+    invoke<ImportCommitResult>("commit_import_playlist", {
+      targetPlaylistId: args.targetPlaylistId,
+      title: args.title,
+      description: args.description,
+      privacy: args.privacy,
+      videoIds: args.videoIds,
+      sourceKind: args.sourceKind ?? null,
+      sourceUrl: args.sourceUrl ?? null,
+      sourceTitle: args.sourceTitle ?? null,
+    }),
+  getPlaylistSyncLink: (playlistId: string) =>
+    invoke<PlaylistSyncLink | null>("get_playlist_sync_link", { playlistId }),
+  removePlaylistSyncLink: (playlistId: string) =>
+    invoke<void>("remove_playlist_sync_link", { playlistId }),
   setArtistSubscription: (channelId: string, subscribe: boolean) =>
     invoke<void>("set_artist_subscription", { channelId, subscribe }),
 

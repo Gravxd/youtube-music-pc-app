@@ -14,6 +14,10 @@ use updater::{UpdateState, UpdaterManager, CURRENT_VERSION, GITHUB_REPO_URL};
 use ytmusic_core::audio_devices::list_output_devices;
 use ytmusic_core::config::{AppConfig, WindowBounds};
 use ytmusic_core::db::AppDb;
+use ytmusic_core::importer::{
+    fetch_external_playlist_url, match_external_track, parse_external_playlist_file,
+    ExternalPlaylist, ExternalTrack, MatchedImportTrack, PlaylistSyncLink,
+};
 use ytmusic_core::innertube::InnerTubeClient;
 use ytmusic_core::ipc::{DaemonCommand, DAEMON_IPC_ADDR, IPC_TOKEN_HEADER};
 use ytmusic_core::logging::init_logging;
@@ -1093,6 +1097,251 @@ async fn set_artist_subscription(channel_id: String, subscribe: bool) -> Result<
         .map_err(|e| e.to_string())
 }
 
+// --- Playlist Import & Sync (Apple Music, Spotify, XML/TXT/CSV/M3U) ---
+
+#[derive(Default)]
+struct ImportMatchState {
+    active_request_id: parking_lot::Mutex<Option<String>>,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[derive(Clone, Serialize)]
+struct ImportMatchProgress {
+    request_id: String,
+    completed: usize,
+    total: usize,
+    current_title: String,
+}
+
+#[derive(Serialize)]
+struct ImportCommitResult {
+    playlist_id: String,
+    browse_id: String,
+    added_count: usize,
+    skipped_duplicates: usize,
+}
+
+#[tauri::command]
+async fn parse_import_playlist_url(url: String) -> Result<ExternalPlaylist, String> {
+    fetch_external_playlist_url(&url)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn parse_import_playlist_file(
+    file_name: String,
+    content: String,
+) -> Result<ExternalPlaylist, String> {
+    parse_external_playlist_file(&file_name, &content).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn cancel_import_match(state: State<'_, ImportMatchState>, request_id: Option<String>) {
+    let cur = state.active_request_id.lock();
+    if request_id.is_none() || cur.as_deref() == request_id.as_deref() {
+        state
+            .cancelled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[tauri::command]
+async fn match_import_tracks(
+    app: AppHandle,
+    state: State<'_, ImportMatchState>,
+    tracks: Vec<ExternalTrack>,
+    target_playlist_id: Option<String>,
+    request_id: String,
+) -> Result<Vec<MatchedImportTrack>, String> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    {
+        let mut active = state.active_request_id.lock();
+        *active = Some(request_id.clone());
+        state.cancelled.store(false, Ordering::SeqCst);
+    }
+
+    let client = build_innertube()?;
+
+    // When syncing into an existing playlist, fetch its full track list so existing songs are skipped
+    let existing_ids: Arc<std::collections::HashSet<String>> =
+        if let Some(ref pid) = target_playlist_id {
+            let ids = client
+                .get_all_playlist_video_ids(pid)
+                .await
+                .unwrap_or_default();
+            Arc::new(ids.into_iter().collect())
+        } else {
+            Arc::new(std::collections::HashSet::new())
+        };
+
+    let total = tracks.len();
+    let completed = Arc::new(AtomicUsize::new(0));
+    let indexed: Vec<(usize, ExternalTrack)> = tracks.into_iter().enumerate().collect();
+
+    // Bounded concurrency (3) keeps matching fast while staying polite to YouTube Music rate limits
+    let mut results: Vec<(usize, MatchedImportTrack)> = futures_util::stream::iter(indexed)
+        .map(|(idx, src)| {
+            let client = client.clone();
+            let existing = existing_ids.clone();
+            let app_c = app.clone();
+            let req_id = request_id.clone();
+            let completed_c = completed.clone();
+            let cancelled = state.cancelled.clone();
+            async move {
+                if cancelled.load(Ordering::SeqCst) {
+                    return None;
+                }
+                let matched = match_external_track(&client, &src, &existing).await;
+                let done = completed_c.fetch_add(1, Ordering::Relaxed) + 1;
+                let _ = app_c.emit(
+                    "import-match-progress",
+                    ImportMatchProgress {
+                        request_id: req_id,
+                        completed: done,
+                        total,
+                        current_title: src.title,
+                    },
+                );
+                Some((idx, matched))
+            }
+        })
+        .buffer_unordered(3)
+        .filter_map(|item| async move { item })
+        .collect()
+        .await;
+
+    if state.cancelled.load(Ordering::SeqCst) {
+        return Err("Import cancelled".to_string());
+    }
+
+    results.sort_by_key(|(idx, _)| *idx);
+    Ok(results.into_iter().map(|(_, m)| m).collect())
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn commit_import_playlist(
+    target_playlist_id: Option<String>,
+    title: String,
+    description: String,
+    privacy: String,
+    video_ids: Vec<String>,
+    source_kind: Option<String>,
+    source_url: Option<String>,
+    source_title: Option<String>,
+) -> Result<ImportCommitResult, String> {
+    let client = build_innertube()?;
+    if !client.is_authenticated() {
+        return Err("Sign in with your Google account to import playlists".to_string());
+    }
+
+    // Deduplicate video IDs while preserving track order
+    let mut seen = std::collections::HashSet::new();
+    let mut unique_ids = Vec::with_capacity(video_ids.len());
+    for vid in video_ids {
+        if seen.insert(vid.clone()) {
+            unique_ids.push(vid);
+        }
+    }
+
+    let (playlist_id, added_count, skipped_duplicates) = if let Some(existing_pid) =
+        target_playlist_id
+    {
+        let clean_pid = existing_pid
+            .strip_prefix("VL")
+            .unwrap_or(&existing_pid)
+            .to_string();
+        let existing_set: std::collections::HashSet<String> = client
+            .get_all_playlist_video_ids(&clean_pid)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        let before = unique_ids.len();
+        let to_add: Vec<String> = unique_ids
+            .into_iter()
+            .filter(|vid| !existing_set.contains(vid))
+            .collect();
+        let skipped = before.saturating_sub(to_add.len());
+        let added = if to_add.is_empty() {
+            0
+        } else {
+            client
+                .add_many_to_playlist(&clean_pid, &to_add)
+                .await
+                .map_err(|e| e.to_string())?
+        };
+        (clean_pid, added, skipped)
+    } else {
+        let clean_title = title.trim();
+        if clean_title.is_empty() {
+            return Err("Enter a name for the new playlist".to_string());
+        }
+        // Create playlist with first batch (or empty), then add remaining in chunks of 25
+        let first_batch: Vec<String> = unique_ids.iter().take(25).cloned().collect();
+        let rest: Vec<String> = unique_ids.iter().skip(25).cloned().collect();
+        let created_id = client
+            .create_playlist(clean_title, description.trim(), &privacy, &first_batch)
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut added = first_batch.len();
+        if !rest.is_empty() {
+            added += client
+                .add_many_to_playlist(&created_id, &rest)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        (created_id, added, 0)
+    };
+
+    if let Ok(db) = AppDb::open() {
+        let _ = db.invalidate_cache_prefix("library:");
+        let _ = db.invalidate_cache_prefix("playlist:");
+        if let (Some(kind), Some(url)) = (source_kind, source_url) {
+            if !url.trim().is_empty() {
+                let link = PlaylistSyncLink {
+                    playlist_id: playlist_id.clone(),
+                    source_kind: kind,
+                    source_url: url,
+                    source_title: source_title.unwrap_or_else(|| title.clone()),
+                    last_synced_at: chrono::Utc::now().timestamp(),
+                };
+                let _ = db.save_playlist_sync_link(&link);
+            }
+        }
+    }
+
+    let browse_id = if playlist_id.starts_with("VL") {
+        playlist_id.clone()
+    } else {
+        format!("VL{playlist_id}")
+    };
+
+    Ok(ImportCommitResult {
+        playlist_id,
+        browse_id,
+        added_count,
+        skipped_duplicates,
+    })
+}
+
+#[tauri::command]
+fn get_playlist_sync_link(playlist_id: String) -> Option<PlaylistSyncLink> {
+    AppDb::open()
+        .ok()
+        .and_then(|db| db.get_playlist_sync_link(&playlist_id))
+}
+
+#[tauri::command]
+fn remove_playlist_sync_link(playlist_id: String) -> Result<(), String> {
+    let db = AppDb::open().map_err(|e| e.to_string())?;
+    db.remove_playlist_sync_link(&playlist_id)
+        .map_err(|e| e.to_string())
+}
+
 // --- Settings, Audio Devices, yt-dlp Manager, Cache ---
 
 #[tauri::command]
@@ -1479,6 +1728,7 @@ pub fn run() {
     init_logging("ytmusic-ui");
     tauri::Builder::default()
         .manage(UpdaterManager::default())
+        .manage(ImportMatchState::default())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(win) = app.get_webview_window("main") {
@@ -1668,6 +1918,13 @@ pub fn run() {
             remove_from_playlist,
             remove_many_from_playlist,
             move_playlist_item,
+            parse_import_playlist_url,
+            parse_import_playlist_file,
+            cancel_import_match,
+            match_import_tracks,
+            commit_import_playlist,
+            get_playlist_sync_link,
+            remove_playlist_sync_link,
             set_artist_subscription,
             get_scrobbler_status,
             connect_listenbrainz,

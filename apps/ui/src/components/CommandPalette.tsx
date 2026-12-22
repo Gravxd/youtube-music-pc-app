@@ -6,6 +6,7 @@ import {
   Library,
   Heart,
   BarChart3,
+  Download,
   Settings,
   Plug,
   Sliders,
@@ -25,6 +26,7 @@ interface CommandPaletteProps {
   onOpenEq: () => void;
   onOpenMiniPlayer: () => void;
   onOpenNowPlaying: () => void;
+  onOpenImport?: () => void;
   onNewTab: () => void;
   onTogglePlay: () => void;
   onNext: () => void;
@@ -46,6 +48,7 @@ export function CommandPalette({
   onOpenEq,
   onOpenMiniPlayer,
   onOpenNowPlaying,
+  onOpenImport,
   onNewTab,
   onTogglePlay,
   onNext,
@@ -129,6 +132,15 @@ export function CommandPalette({
         icon: <Sliders className="w-4 h-4 text-zinc-400" />,
         run: () => onOpenEq(),
       },
+      ...(onOpenImport
+        ? [
+            {
+              label: "Import / Sync Playlist (Apple Music & Spotify)",
+              icon: <Download className="w-4 h-4 text-zinc-400" />,
+              run: () => onOpenImport(),
+            },
+          ]
+        : []),
       {
         label: "Stream Deck & Plugins",
         icon: <Plug className="w-4 h-4 text-zinc-400" />,
@@ -187,6 +199,7 @@ export function CommandPalette({
     onOpenEq,
     onOpenMiniPlayer,
     onOpenNowPlaying,
+    onOpenImport,
     onNewTab,
     onTogglePlay,
     onNext,

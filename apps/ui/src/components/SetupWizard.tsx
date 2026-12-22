@@ -19,8 +19,15 @@ import {
 } from "lucide-react";
 import { api } from "../api";
 import type { AccountInfo, AppConfig, AudioQuality, StreamDeckStatus } from "../types";
-import { Artwork, btnPrimary, btnSecondary } from "./HomeView";
+import { Artwork, btnPrimary, btnSecondary, inputClass } from "./HomeView";
 import { OutputDeviceSelect, StatusBadge, Toggle } from "./SettingsView";
+import {
+  AVATAR_PRESETS,
+  UserAvatar,
+  extractFirstName,
+  getDisplayName,
+  getInitials,
+} from "../utils/profile";
 
 interface SetupWizardProps {
   initialConfig: AppConfig;
@@ -157,7 +164,7 @@ export function SetupWizard({
                   <Zap className="w-4 h-4 text-accent mb-2" />
                   <div className="text-xs font-semibold text-zinc-100">Instant Playback</div>
                   <p className="text-[0.72rem] text-zinc-400 mt-1 leading-relaxed">
-                    Background audio engine keeps playing even when you close the window.
+                    Pure-Rust audio engine with instant starts and automatic session restore.
                   </p>
                 </div>
                 <div className="ytm-surface rounded-xl p-3.5">
@@ -179,15 +186,18 @@ export function SetupWizard({
               {/* Google Sign-In card */}
               <div className="ytm-surface rounded-xl p-4 flex flex-wrap items-center justify-between gap-4 text-left">
                 <div className="flex items-center gap-3 min-w-0">
-                  <Artwork
-                    src={account.avatar_url}
-                    icon={User}
-                    className="w-11 h-11 rounded-full shrink-0 border border-white/[0.1]"
+                  <UserAvatar
+                    account={account}
+                    config={draft}
+                    size="md"
+                    className="border border-white/[0.1]"
                   />
                   <div className="min-w-0">
                     <div className="flex items-center gap-2">
                       <span className="text-xs font-semibold text-white truncate">
-                        {account.signed_in ? account.name ?? "Signed in with Google" : "Connect YouTube Music"}
+                        {account.signed_in
+                          ? getDisplayName(draft, account) ?? account.name ?? "Signed in with Google"
+                          : "Connect YouTube Music"}
                       </span>
                       {account.is_premium && (
                         <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-amber-500/20 border border-amber-400/40 text-amber-200 text-[9px] font-bold uppercase">
@@ -211,6 +221,76 @@ export function SetupWizard({
                     Sign in with Google
                   </button>
                 )}
+              </div>
+
+              {/* Personalize display name & avatar */}
+              <div className="ytm-surface rounded-xl p-4 text-left space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <div className="text-xs font-semibold text-zinc-100">What should we call you?</div>
+                    <div className="text-[0.72rem] text-zinc-400 mt-0.5">
+                      Optional local name &amp; avatar — defaults to your Google first name.
+                    </div>
+                  </div>
+                  <input
+                    type="text"
+                    maxLength={40}
+                    value={draft.display_name ?? ""}
+                    onChange={(e) => update({ display_name: e.target.value || null })}
+                    placeholder={extractFirstName(account.name) ?? "Your name"}
+                    aria-label="What should we call you"
+                    className={`${inputClass} !w-52`}
+                  />
+                </div>
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => update({ avatar_preset: null })}
+                    className={`flex items-center gap-1.5 pl-1 pr-2 py-1 rounded-full border text-[0.72rem] transition-colors ${
+                      !draft.avatar_preset || draft.avatar_preset === "google"
+                        ? "border-accent bg-accent/15 text-white font-medium"
+                        : "border-white/[0.08] bg-surface-0 text-zinc-300 hover:border-white/[0.2]"
+                    }`}
+                  >
+                    <Artwork src={account.avatar_url} icon={User} className="w-5 h-5 rounded-full" />
+                    Google
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => update({ avatar_preset: "initials" })}
+                    className={`flex items-center gap-1.5 pl-1 pr-2 py-1 rounded-full border text-[0.72rem] transition-colors ${
+                      draft.avatar_preset === "initials"
+                        ? "border-accent bg-accent/15 text-white font-medium"
+                        : "border-white/[0.08] bg-surface-0 text-zinc-300 hover:border-white/[0.2]"
+                    }`}
+                  >
+                    <span className="w-5 h-5 rounded-full bg-accent text-white text-[0.62rem] font-bold flex items-center justify-center">
+                      {getInitials(getDisplayName(draft, account) ?? account.name)}
+                    </span>
+                    Initials
+                  </button>
+                  {AVATAR_PRESETS.map((preset) => {
+                    const Icon = preset.icon;
+                    const selected = draft.avatar_preset === preset.id;
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        title={preset.label}
+                        onClick={() => update({ avatar_preset: preset.id })}
+                        className={`p-0.5 rounded-full border-2 transition-transform hover:scale-105 ${
+                          selected ? "border-white scale-105" : "border-transparent"
+                        }`}
+                      >
+                        <span
+                          className={`w-6 h-6 rounded-full bg-gradient-to-br ${preset.gradient} text-white flex items-center justify-center`}
+                        >
+                          <Icon className="w-3 h-3" />
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
 
               <div className="pt-1 flex flex-col items-center gap-1.5">

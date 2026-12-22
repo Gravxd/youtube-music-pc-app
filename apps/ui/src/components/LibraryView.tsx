@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { Clock, Disc, Heart, ListMusic, Loader2, LogIn, Play, Plus, Shuffle, User, type LucideIcon } from "lucide-react";
+import { Clock, Disc, Download, Heart, ListMusic, Loader2, LogIn, Play, Plus, Shuffle, User, type LucideIcon } from "lucide-react";
 import { api } from "../api";
 import type { AccountInfo, LikeStatus, PlaylistSummary, Route, ShelfItem, Track } from "../types";
 import {
@@ -202,6 +202,7 @@ export function LibraryView({
   likeOverrides,
   onLikeChanged,
   onRefreshPlaylists,
+  onOpenImport,
   onNavigate,
   onPlayTrack,
   onOpenContextMenu,
@@ -216,6 +217,7 @@ export function LibraryView({
   likeOverrides?: Record<string, LikeStatus>;
   onLikeChanged?: (videoId: string, status: LikeStatus) => void;
   onRefreshPlaylists: () => void;
+  onOpenImport?: () => void;
   onNavigate: (r: Route) => void;
   onPlayTrack: (track: Track, context?: Track[], startIndex?: number) => void;
   onOpenContextMenu: (e: React.MouseEvent, track: Track) => void;
@@ -314,6 +316,12 @@ export function LibraryView({
         {tab === "playlists" && account.signed_in && (
           <div className="flex items-center gap-2">
             <RefreshButton loading={false} onClick={onRefreshPlaylists} />
+            {onOpenImport && (
+              <button onClick={onOpenImport} className={btnSecondary}>
+                <Download className="w-3.5 h-3.5" />
+                Import playlist
+              </button>
+            )}
             <button onClick={() => setCreating(true)} className={btnPrimary}>
               <Plus className="w-3.5 h-3.5" />
               New playlist

@@ -25,6 +25,7 @@ import { HomeView, NewTabContext } from "./components/HomeView";
 import { ExploreView } from "./components/ExploreView";
 import { SearchView } from "./components/SearchView";
 import { CreatePlaylistModal, LibraryView } from "./components/LibraryView";
+import { ImportPlaylistModal } from "./components/ImportPlaylistModal";
 import { PlaylistView } from "./components/PlaylistView";
 import { ArtistView } from "./components/ArtistView";
 import { StatsView } from "./components/StatsView";
@@ -175,6 +176,12 @@ export default function App() {
   const [showEq, setShowEq] = useState(false);
   const [showPalette, setShowPalette] = useState(false);
   const [creatingPlaylist, setCreatingPlaylist] = useState(false);
+  const [importModal, setImportModal] = useState<{
+    targetPlaylistId?: string | null;
+    sourceUrl?: string | null;
+    autoStartSync?: boolean;
+  } | null>(null);
+  const [playlistRefreshSeq, setPlaylistRefreshSeq] = useState(0);
   const [nowPlayingOpen, setNowPlayingOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [likeOverrides, setLikeOverrides] = useState<Record<string, LikeStatus>>({});
@@ -787,6 +794,16 @@ export default function App() {
   const handleOpenEq = useCallback(() => setShowEq(true), []);
   const handleOpenPalette = useCallback(() => setShowPalette(true), []);
   const handleCreatePlaylist = useCallback(() => setCreatingPlaylist(true), []);
+  const handleOpenImport = useCallback(
+    (targetPlaylistId?: string | null, sourceUrl?: string | null, autoStartSync = false) => {
+      if (!account.signed_in) {
+        notify("Sign in with your Google account to import playlists");
+        return;
+      }
+      setImportModal({ targetPlaylistId, sourceUrl, autoStartSync });
+    },
+    [account.signed_in, notify]
+  );
   const handleTogglePlay = useCallback(() => void sendCmd({ type: "toggle_play" }), [sendCmd]);
   const handleNext = useCallback(() => void sendCmd({ type: "next" }), [sendCmd]);
   const handlePrev = useCallback(() => void sendCmd({ type: "previous" }), [sendCmd]);
@@ -891,6 +908,7 @@ export default function App() {
           onNavigate={navigate}
           onOpenPalette={handleOpenPalette}
           account={account}
+          config={config}
           onSignIn={handleSignIn}
           daemonRunning={snapshot.daemon_running}
         />
@@ -924,6 +942,7 @@ export default function App() {
               <HomeView
                 route={route}
                 account={account}
+                config={config}
                 accountLoaded={accountLoaded}
                 currentVideoId={currentVideoId}
                 isPlaying={snapshot.is_playing}
@@ -962,6 +981,7 @@ export default function App() {
                 likeOverrides={likeOverrides}
                 onLikeChanged={recordLikeOverride}
                 onRefreshPlaylists={() => refreshPlaylists(true)}
+                onOpenImport={() => handleOpenImport(null, null, false)}
                 onNavigate={navigate}
                 onPlayTrack={handlePlayTrack}
                 onOpenContextMenu={handleOpenContextMenu}
@@ -972,6 +992,7 @@ export default function App() {
             {route.name === "playlist" && (
               <PlaylistView
                 browseId={route.browseId}
+                refreshSeq={playlistRefreshSeq}
                 currentVideoId={currentVideoId}
                 isPlaying={snapshot.is_playing}
                 likeOverrides={likeOverrides}
@@ -982,6 +1003,9 @@ export default function App() {
                 onOpenContextMenu={handleOpenContextMenu}
                 onNotify={notify}
                 onPlaylistsChanged={() => refreshPlaylists(true)}
+                onOpenSync={(pid, url, autoStart) =>
+                  handleOpenImport(pid, url ?? null, Boolean(autoStart))
+                }
                 onTitleResolved={updateActiveTabTitle}
               />
             )}
@@ -1121,6 +1145,29 @@ export default function App() {
           />
         )}
 
+        {importModal && (
+          <ImportPlaylistModal
+            playlists={playlists}
+            initialTargetPlaylistId={importModal.targetPlaylistId}
+            initialUrl={importModal.sourceUrl}
+            autoStartSync={importModal.autoStartSync}
+            onClose={() => setImportModal(null)}
+            onCompleted={({ browseId, title, addedCount, skippedDuplicates, isSync }) => {
+              setImportModal(null);
+              const msg = isSync
+                ? addedCount > 0
+                  ? `Synced ${addedCount} new track${addedCount === 1 ? "" : "s"} into "${title}"${skippedDuplicates > 0 ? ` (${skippedDuplicates} already present)` : ""}`
+                  : `"${title}" is already up to date`
+                : `Imported "${title}" (${addedCount} track${addedCount === 1 ? "" : "s"})`;
+              notify(msg);
+              setPlaylistRefreshSeq((s) => s + 1);
+              void refreshPlaylists(true);
+              navigate({ name: "playlist", browseId });
+            }}
+            onNotify={notify}
+          />
+        )}
+
         <ChangelogModal
           open={changelogOpen}
           currentVersion={appVersion}
@@ -1139,6 +1186,9 @@ export default function App() {
             onOpenNowPlaying={() => {
               if (snapshot.current_track) setNowPlayingOpen(true);
             }}
+            onOpenImport={
+              account.signed_in ? () => handleOpenImport(null, null, false) : undefined
+            }
             onNewTab={() => openInNewTab({ name: "home" }, "Home")}
             onTogglePlay={handleTogglePlay}
             onNext={handleNext}

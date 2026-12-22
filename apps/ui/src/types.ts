@@ -193,6 +193,8 @@ export interface AppConfig {
   cache_limit_mb: number;
   report_playback_history: boolean;
   auto_check_updates: boolean;
+  display_name?: string | null;
+  avatar_preset?: string | null;
   window_bounds?: WindowBounds | null;
 }
 
@@ -313,6 +315,54 @@ export interface StreamDeckStatus {
   bundled_version: string;
   update_available: boolean;
   plugin_dir: string;
+}
+
+export type ImportSourceKind = "apple_music" | "spotify" | "file";
+
+export interface ExternalTrack {
+  title: string;
+  artist: string;
+  album: string | null;
+  duration_secs: number | null;
+  is_explicit: boolean | null;
+}
+
+export interface ExternalPlaylist {
+  source_kind: ImportSourceKind;
+  source_url: string | null;
+  title: string;
+  subtitle: string | null;
+  tracks: ExternalTrack[];
+  total_track_count: number | null;
+  truncated_warning: string | null;
+}
+
+export interface MatchCandidate {
+  track: Track;
+  score: number;
+  confidence: "exact" | "good" | "low";
+}
+
+export interface MatchedImportTrack {
+  source: ExternalTrack;
+  best: MatchCandidate | null;
+  alternatives: MatchCandidate[];
+  already_in_target: boolean;
+}
+
+export interface PlaylistSyncLink {
+  playlist_id: string;
+  source_kind: string;
+  source_url: string;
+  source_title: string;
+  last_synced_at: number;
+}
+
+export interface ImportCommitResult {
+  playlist_id: string;
+  browse_id: string;
+  added_count: number;
+  skipped_duplicates: number;
 }
 
 export type UpdateState =

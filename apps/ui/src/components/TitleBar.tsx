@@ -13,7 +13,8 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
 } from "lucide-react";
-import type { AccountInfo, Route } from "../types";
+import type { AccountInfo, AppConfig, Route } from "../types";
+import { UserAvatar, getDisplayName } from "../utils/profile";
 
 interface TitleBarProps {
   canGoBack: boolean;
@@ -26,6 +27,7 @@ interface TitleBarProps {
   onNavigate: (r: Route) => void;
   onOpenPalette: () => void;
   account: AccountInfo;
+  config?: AppConfig | null;
   onSignIn: () => void;
   daemonRunning: boolean;
 }
@@ -41,12 +43,12 @@ export const TitleBar = memo(function TitleBar({
   onNavigate,
   onOpenPalette,
   account,
+  config,
   onSignIn,
   daemonRunning,
 }: TitleBarProps) {
   const [searchInput, setSearchInput] = useState(searchQuery ?? "");
   const [isMaximized, setIsMaximized] = useState(false);
-  const [avatarFailed, setAvatarFailed] = useState<string | null>(null);
 
   useEffect(() => {
     if (searchQuery !== undefined) {
@@ -178,22 +180,11 @@ export const TitleBar = memo(function TitleBar({
           <button
             onClick={() => onNavigate({ name: "settings", tab: "account" })}
             className="flex items-center gap-2 pl-1 pr-2 py-1 rounded-full bg-surface-2 border border-white/[0.08] hover:bg-surface-3 hover:border-white/[0.14] transition-colors"
-            title={account.name ?? "Google Account"}
+            title={getDisplayName(config, account) ?? account.name ?? "Google Account"}
           >
-            {account.avatar_url && avatarFailed !== account.avatar_url ? (
-              <img
-                src={account.avatar_url}
-                alt=""
-                onError={() => setAvatarFailed(account.avatar_url)}
-                className="w-5 h-5 rounded-full object-cover"
-              />
-            ) : (
-              <span className="w-5 h-5 rounded-full bg-accent text-[0.68rem] font-bold flex items-center justify-center text-white">
-                {(account.name ?? "U")[0].toUpperCase()}
-              </span>
-            )}
+            <UserAvatar account={account} config={config} size="xs" />
             <span className="text-xs font-semibold text-zinc-100 max-w-[110px] truncate">
-              {account.name ?? "Signed In"}
+              {getDisplayName(config, account) ?? account.name ?? "Signed In"}
             </span>
             {account.is_premium && (
               <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-gradient-to-r from-amber-500/25 via-yellow-400/20 to-amber-500/25 border border-amber-400/45 text-amber-200 text-[9px] font-bold uppercase tracking-wider shrink-0">

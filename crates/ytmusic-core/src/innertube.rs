@@ -751,23 +751,72 @@ impl InnerTubeClient {
     }
 
     pub async fn add_to_playlist(&self, playlist_id: &str, video_id: &str) -> Result<()> {
+        self.add_many_to_playlist(playlist_id, &[video_id.to_string()])
+            .await?;
+        Ok(())
+    }
+
+    pub async fn add_many_to_playlist(
+        &self,
+        playlist_id: &str,
+        video_ids: &[String],
+    ) -> Result<usize> {
         if !self.is_authenticated() {
             return Err(anyhow!("Sign in with your Google account to edit playlists"));
         }
+        let valid: Vec<&str> = video_ids
+            .iter()
+            .map(|s| s.as_str())
+            .filter(|v| is_valid_video_id(v))
+            .collect();
+        if valid.is_empty() {
+            return Ok(0);
+        }
         let pid = playlist_id.strip_prefix("VL").unwrap_or(playlist_id);
-        self.post_endpoint(
-            "browse/edit_playlist",
-            json!({
-                "playlistId": pid,
-                "actions": [{
-                    "action": "ACTION_ADD_VIDEO",
-                    "addedVideoId": video_id,
-                    "dedupeOption": "DEDUPE_OPTION_CHECK"
-                }]
-            }),
-        )
-        .await?;
-        Ok(())
+        let mut added = 0usize;
+        // Batch up to 25 additions per browse/edit_playlist request with server-side dedupe skip
+        for chunk in valid.chunks(25) {
+            let actions: Vec<Value> = chunk
+                .iter()
+                .map(|vid| {
+                    json!({
+                        "action": "ACTION_ADD_VIDEO",
+                        "addedVideoId": vid,
+                        "dedupeOption": "DEDUPE_OPTION_SKIP"
+                    })
+                })
+                .collect();
+            self.post_endpoint(
+                "browse/edit_playlist",
+                json!({
+                    "playlistId": pid,
+                    "actions": actions
+                }),
+            )
+            .await?;
+            added += chunk.len();
+        }
+        Ok(added)
+    }
+
+    /// Collects all track video IDs across all pages of a playlist (used for duplicate-free re-sync).
+    pub async fn get_all_playlist_video_ids(&self, playlist_id: &str) -> Result<Vec<String>> {
+        let detail = self.get_playlist(playlist_id).await?;
+        let mut ids: Vec<String> = detail.tracks.into_iter().map(|t| t.video_id).collect();
+        let mut next = detail.continuation;
+        let mut pages = 0usize;
+        while let Some(token) = next {
+            if pages >= 30 {
+                break;
+            }
+            pages += 1;
+            let (more, next_tok) = self
+                .get_playlist_continuation(&token, Some(&detail.id))
+                .await?;
+            ids.extend(more.into_iter().map(|t| t.video_id));
+            next = next_tok.filter(|t| t != &token);
+        }
+        Ok(ids)
     }
 
     pub async fn remove_from_playlist(

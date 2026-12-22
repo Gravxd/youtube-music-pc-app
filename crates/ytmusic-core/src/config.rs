@@ -83,6 +83,8 @@ pub struct AppConfig {
     pub cache_limit_mb: u64,
     pub report_playback_history: bool,
     pub auto_check_updates: bool,
+    pub display_name: Option<String>,
+    pub avatar_preset: Option<String>,
     pub window_bounds: Option<WindowBounds>,
 }
 
@@ -123,6 +125,8 @@ impl Default for AppConfig {
             cache_limit_mb: 512,
             report_playback_history: true,
             auto_check_updates: true,
+            display_name: None,
+            avatar_preset: None,
             window_bounds: None,
         }
     }

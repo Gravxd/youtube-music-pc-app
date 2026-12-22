@@ -24,8 +24,9 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { api } from "../api";
-import type { AccountInfo, ArtistRef, HomeShelf, MoodPill, Route, ShelfItem, Track } from "../types";
+import type { AccountInfo, AppConfig, ArtistRef, HomeShelf, MoodPill, Route, ShelfItem, Track } from "../types";
 import { formatDuration } from "../types";
+import { UserAvatar, getDisplayName } from "../utils/profile";
 
 export const NewTabContext = createContext<((route: Route, title?: string) => void) | null>(null);
 
@@ -677,6 +678,7 @@ export function Modal({
 export function HomeView({
   route,
   account,
+  config,
   accountLoaded,
   currentVideoId,
   isPlaying,
@@ -687,6 +689,7 @@ export function HomeView({
 }: {
   route: Extract<Route, { name: "home" }>;
   account: AccountInfo;
+  config?: AppConfig | null;
   accountLoaded: boolean;
   currentVideoId: string | null;
   isPlaying: boolean;
@@ -726,7 +729,7 @@ export function HomeView({
     return "Good evening";
   })();
 
-  const firstName = account.name?.split(" ")[0];
+  const firstName = getDisplayName(config, account);
 
   return (
     <div className="p-6 space-y-6">
@@ -748,13 +751,12 @@ export function HomeView({
           />
           <div className="relative flex flex-wrap items-center justify-between gap-4">
             <div className="flex items-center gap-4 min-w-0">
-              {account.avatar_url ? (
-                <Artwork src={account.avatar_url} icon={User} className="w-12 h-12 rounded-full shrink-0 border border-white/[0.12]" />
-              ) : (
-                <span className="w-12 h-12 rounded-full bg-accent flex items-center justify-center text-white text-lg font-bold shrink-0">
-                  {(firstName ?? "U")[0].toUpperCase()}
-                </span>
-              )}
+              <UserAvatar
+                account={account}
+                config={config}
+                size="md"
+                className="!w-12 !h-12 border border-white/[0.12]"
+              />
               <div className="min-w-0">
                 <div className="flex items-center gap-2.5 flex-wrap">
                   <h1 className="font-brand text-2xl font-extrabold tracking-tight text-white truncate">

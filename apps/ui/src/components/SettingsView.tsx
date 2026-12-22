@@ -37,6 +37,13 @@ import type {
 } from "../types";
 import { formatBytes } from "../types";
 import { Artwork, btnPrimary, btnSecondary, inputClass, useLoader } from "./HomeView";
+import {
+  AVATAR_PRESETS,
+  UserAvatar,
+  extractFirstName,
+  getDisplayName,
+  getInitials,
+} from "../utils/profile";
 
 type SettingsTab = "general" | "audio" | "integrations" | "account";
 type HotkeyAction = Exclude<keyof HotkeyConfig, "enabled">;
@@ -1256,25 +1263,39 @@ function IntegrationsTab({
 }
 
 function AccountTab({
+  config,
+  update,
   account,
   onSignIn,
   onSignOut,
 }: {
+  config: AppConfig;
+  update: UpdateConfig;
   account: AccountInfo;
   onSignIn: () => void;
   onSignOut: () => void;
 }) {
   const { data: vault, error } = useLoader(() => api.getVaultStatus(), [account.signed_in]);
+  const defaultFirstName = extractFirstName(account.name);
+  const effectiveName = getDisplayName(config, account);
+  const activeAvatar = config.avatar_preset ?? "google";
 
   return (
     <>
       <Section title="Google account">
         <div className="flex flex-wrap items-center gap-4 p-4">
-          <Artwork src={account.avatar_url} icon={User} className="w-14 h-14 rounded-full shrink-0 border border-white/[0.1]" />
+          <UserAvatar
+            account={account}
+            config={config}
+            size="lg"
+            className="border border-white/[0.1]"
+          />
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2.5 flex-wrap">
               <span className="font-brand text-base font-bold text-white truncate">
-                {account.signed_in ? account.name ?? "Google Account" : "Not signed in"}
+                {account.signed_in
+                  ? effectiveName ?? account.name ?? "Google Account"
+                  : effectiveName ?? "Not signed in"}
               </span>
               {account.is_premium && (
                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-gradient-to-r from-amber-500/25 via-yellow-400/20 to-amber-500/25 border border-amber-400/45 text-amber-200 text-[0.68rem] font-bold uppercase tracking-wider">
@@ -1285,7 +1306,9 @@ function AccountTab({
             </div>
             <p className="mt-0.5 text-xs text-zinc-400 truncate">
               {account.signed_in
-                ? "Connected to YouTube Music"
+                ? account.name && effectiveName !== account.name
+                  ? `Signed in as ${account.name} on YouTube Music`
+                  : "Connected to YouTube Music"
                 : "Sign in to sync your library, likes and playlists."}
             </p>
           </div>
@@ -1307,6 +1330,107 @@ function AccountTab({
         >
           <StatusBadge ok={vault ? vault.dpapi_encrypted : true}>Protected</StatusBadge>
         </Row>
+      </Section>
+
+      <Section title="Local profile">
+        <Row
+          title="What should we call you?"
+          description={
+            defaultFirstName
+              ? `Shown in greetings and the title bar. Leave blank to use "${defaultFirstName}" from your Google account.`
+              : "Shown in greetings and the title bar (stored locally on this PC only)."
+          }
+        >
+          <div className="flex items-center gap-2 w-64 max-w-full">
+            <input
+              type="text"
+              maxLength={40}
+              value={config.display_name ?? ""}
+              onChange={(e) => update({ display_name: e.target.value || null }, 350)}
+              placeholder={defaultFirstName ?? "Your name"}
+              aria-label="Local display name"
+              className={inputClass}
+            />
+            {config.display_name && (
+              <button
+                type="button"
+                onClick={() => update({ display_name: null })}
+                className="px-2 py-1.5 rounded-lg text-xs text-zinc-400 hover:text-white hover:bg-white/[0.06] shrink-0"
+                title="Reset to Google first name"
+              >
+                Reset
+              </button>
+            )}
+          </div>
+        </Row>
+
+        <div className="px-4 py-3.5 space-y-3">
+          <div>
+            <div className="text-xs font-medium text-zinc-100">Avatar</div>
+            <div className="mt-0.5 text-xs text-zinc-400">
+              Use your Google photo, your initials, or pick a local preset.
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => update({ avatar_preset: null })}
+              aria-pressed={activeAvatar === "google"}
+              className={`flex items-center gap-2 pl-1.5 pr-2.5 py-1.5 rounded-full border text-xs transition-colors ${
+                activeAvatar === "google"
+                  ? "border-accent bg-accent/15 text-white font-medium"
+                  : "border-white/[0.08] bg-surface-0 text-zinc-300 hover:border-white/[0.2]"
+              }`}
+            >
+              <Artwork
+                src={account.avatar_url}
+                icon={User}
+                className="w-6 h-6 rounded-full shrink-0"
+              />
+              Google
+            </button>
+
+            <button
+              type="button"
+              onClick={() => update({ avatar_preset: "initials" })}
+              aria-pressed={activeAvatar === "initials"}
+              className={`flex items-center gap-2 pl-1.5 pr-2.5 py-1.5 rounded-full border text-xs transition-colors ${
+                activeAvatar === "initials"
+                  ? "border-accent bg-accent/15 text-white font-medium"
+                  : "border-white/[0.08] bg-surface-0 text-zinc-300 hover:border-white/[0.2]"
+              }`}
+            >
+              <span className="w-6 h-6 rounded-full bg-accent text-white text-[0.68rem] font-bold flex items-center justify-center shrink-0">
+                {getInitials(effectiveName ?? account.name)}
+              </span>
+              Initials
+            </button>
+
+            {AVATAR_PRESETS.map((preset) => {
+              const Icon = preset.icon;
+              const selected = activeAvatar === preset.id;
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  title={preset.label}
+                  aria-label={`${preset.label} avatar`}
+                  aria-pressed={selected}
+                  onClick={() => update({ avatar_preset: preset.id })}
+                  className={`p-0.5 rounded-full border-2 transition-transform hover:scale-105 ${
+                    selected ? "border-white scale-105" : "border-transparent"
+                  }`}
+                >
+                  <span
+                    className={`w-7 h-7 rounded-full bg-gradient-to-br ${preset.gradient} text-white flex items-center justify-center`}
+                  >
+                    <Icon className="w-3.5 h-3.5" />
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
       </Section>
 
       <CollapsibleSection
@@ -1447,7 +1571,15 @@ export function SettingsView({
       )}
       {tab === "audio" && <AudioTab config={draft} update={update} onNotify={onNotify} />}
       {tab === "integrations" && <IntegrationsTab config={draft} update={update} onNotify={onNotify} />}
-      {tab === "account" && <AccountTab account={account} onSignIn={onSignIn} onSignOut={onSignOut} />}
+      {tab === "account" && (
+        <AccountTab
+          config={draft}
+          update={update}
+          account={account}
+          onSignIn={onSignIn}
+          onSignOut={onSignOut}
+        />
+      )}
     </div>
   );
 }

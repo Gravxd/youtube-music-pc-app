@@ -1,4 +1,5 @@
 use crate::data_dir;
+use crate::importer::PlaylistSyncLink;
 use crate::models::{
     DailyPlayStat, HistoryEntry, ListeningStats, SavedSessionState, StreamInfo, TopArtistStat,
     TopTrackStat, Track,
@@ -66,6 +67,14 @@ impl AppDb {
                     id INTEGER PRIMARY KEY CHECK (id = 1),
                     state_json TEXT NOT NULL,
                     updated_at INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS playlist_sync_links (
+                    playlist_id TEXT PRIMARY KEY,
+                    source_kind TEXT NOT NULL,
+                    source_url TEXT NOT NULL,
+                    source_title TEXT NOT NULL,
+                    last_synced_at INTEGER NOT NULL
                 );
                 ",
             )?;
@@ -151,6 +160,63 @@ impl AppDb {
             conn.execute("DELETE FROM search_history", [])?;
             conn.execute("DELETE FROM local_history", [])?;
             conn.execute("DELETE FROM queue_state", [])?;
+            conn.execute("DELETE FROM playlist_sync_links", [])?;
+            Ok(())
+        })
+    }
+
+    pub fn save_playlist_sync_link(&self, link: &PlaylistSyncLink) -> Result<()> {
+        let pid = link.playlist_id.strip_prefix("VL").unwrap_or(&link.playlist_id);
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO playlist_sync_links (playlist_id, source_kind, source_url, source_title, last_synced_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(playlist_id) DO UPDATE SET
+                   source_kind = excluded.source_kind,
+                   source_url = excluded.source_url,
+                   source_title = excluded.source_title,
+                   last_synced_at = excluded.last_synced_at",
+                params![
+                    pid,
+                    link.source_kind,
+                    link.source_url,
+                    link.source_title,
+                    link.last_synced_at
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn get_playlist_sync_link(&self, playlist_id: &str) -> Option<PlaylistSyncLink> {
+        let pid = playlist_id.strip_prefix("VL").unwrap_or(playlist_id);
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT playlist_id, source_kind, source_url, source_title, last_synced_at
+                 FROM playlist_sync_links WHERE playlist_id = ?1",
+            )?;
+            let link = stmt.query_row(params![pid], |r| {
+                Ok(PlaylistSyncLink {
+                    playlist_id: r.get(0)?,
+                    source_kind: r.get(1)?,
+                    source_url: r.get(2)?,
+                    source_title: r.get(3)?,
+                    last_synced_at: r.get(4)?,
+                })
+            })?;
+            Ok(Some(link))
+        })
+        .ok()
+        .flatten()
+    }
+
+    pub fn remove_playlist_sync_link(&self, playlist_id: &str) -> Result<()> {
+        let pid = playlist_id.strip_prefix("VL").unwrap_or(playlist_id);
+        self.with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM playlist_sync_links WHERE playlist_id = ?1",
+                params![pid],
+            )?;
             Ok(())
         })
     }

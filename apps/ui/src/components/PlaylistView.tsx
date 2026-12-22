@@ -12,13 +12,14 @@ import {
   Loader2,
   Pause,
   Play,
+  RefreshCw,
   Search,
   SearchX,
   Shuffle,
   Trash2,
 } from "lucide-react";
 import { api } from "../api";
-import type { LikeStatus, PlaylistDetail, Route, Track } from "../types";
+import type { LikeStatus, PlaylistDetail, PlaylistSyncLink, Route, Track } from "../types";
 import { formatArtists, formatDuration } from "../types";
 import {
   ArtistLinks,
@@ -806,6 +807,7 @@ function RemoveDuplicatesModal({
 
 export function PlaylistView({
   browseId,
+  refreshSeq = 0,
   currentVideoId,
   isPlaying,
   likeOverrides,
@@ -816,9 +818,11 @@ export function PlaylistView({
   onOpenContextMenu,
   onNotify,
   onPlaylistsChanged,
+  onOpenSync,
   onTitleResolved,
 }: {
   browseId: string;
+  refreshSeq?: number;
   currentVideoId: string | null;
   isPlaying: boolean;
   likeOverrides?: Record<string, LikeStatus>;
@@ -829,11 +833,12 @@ export function PlaylistView({
   onOpenContextMenu: (e: React.MouseEvent, track: Track, playlistId?: string) => void;
   onNotify: (msg: string) => void;
   onPlaylistsChanged: () => void;
+  onOpenSync?: (playlistId: string, sourceUrl?: string | null, autoStart?: boolean) => void;
   onTitleResolved?: (title: string) => void;
 }) {
   const { data: detail, error, loading, reload, setData } = useLoader(
     (force) => api.getPlaylist(browseId, force),
-    [browseId]
+    [browseId, refreshSeq]
   );
   const [filter, setFilter] = useState("");
   const [sort, setSort] = useState<PlaylistSort>(() => loadSavedSort(browseId));
@@ -842,6 +847,15 @@ export function PlaylistView({
   const [showDedupe, setShowDedupe] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [syncLink, setSyncLink] = useState<PlaylistSyncLink | null>(null);
+
+  useEffect(() => {
+    setSyncLink(null);
+    api
+      .getPlaylistSyncLink(browseId)
+      .then(setSyncLink)
+      .catch(() => setSyncLink(null));
+  }, [browseId, refreshSeq]);
 
   useEffect(() => {
     setFilter("");
@@ -1073,6 +1087,24 @@ export function PlaylistView({
               Shuffle
             </button>
             <RefreshButton loading={loading} onClick={reload} />
+            {detail.is_editable && onOpenSync && (
+              <button
+                onClick={() =>
+                  onOpenSync(detail.id, syncLink?.source_url ?? null, Boolean(syncLink))
+                }
+                title={
+                  syncLink
+                    ? `Linked to ${syncLink.source_url}`
+                    : "Import or sync tracks from Apple Music or Spotify into this playlist"
+                }
+                className={btnSecondary}
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                {syncLink
+                  ? `Sync from ${syncLink.source_kind === "apple_music" ? "Apple Music" : "Spotify"}`
+                  : "Sync tracks"}
+              </button>
+            )}
             {detail.is_editable && tracks.length > 1 && (
               <button onClick={() => setShowDedupe(true)} className={btnSecondary}>
                 <CopyMinus className="w-3.5 h-3.5" />
