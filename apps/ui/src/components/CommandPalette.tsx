@@ -5,12 +5,16 @@ import {
   Compass,
   Library,
   Heart,
+  BarChart3,
   Settings,
   Plug,
   Sliders,
   ListMusic,
   Play,
   SkipForward,
+  PictureInPicture2,
+  Maximize2,
+  Plus,
 } from "lucide-react";
 import type { PlaylistSummary, Route } from "../types";
 
@@ -19,6 +23,9 @@ interface CommandPaletteProps {
   onClose: () => void;
   onNavigate: (r: Route) => void;
   onOpenEq: () => void;
+  onOpenMiniPlayer: () => void;
+  onOpenNowPlaying: () => void;
+  onNewTab: () => void;
   onTogglePlay: () => void;
   onNext: () => void;
 }
@@ -28,6 +35,9 @@ export function CommandPalette({
   onClose,
   onNavigate,
   onOpenEq,
+  onOpenMiniPlayer,
+  onOpenNowPlaying,
+  onNewTab,
   onTogglePlay,
   onNext,
 }: CommandPaletteProps) {
@@ -65,6 +75,26 @@ export function CommandPalette({
       label: "Go to Liked Songs",
       icon: <Heart className="w-4 h-4" />,
       run: () => onNavigate({ name: "playlist", browseId: "VLLM" }),
+    },
+    {
+      label: "Go to Listening Recap & Stats",
+      icon: <BarChart3 className="w-4 h-4" />,
+      run: () => onNavigate({ name: "stats" }),
+    },
+    {
+      label: "Open Full-Screen Now Playing & Lyrics",
+      icon: <Maximize2 className="w-4 h-4" />,
+      run: () => onOpenNowPlaying(),
+    },
+    {
+      label: "Pop out Always-on-Top Mini-Player",
+      icon: <PictureInPicture2 className="w-4 h-4" />,
+      run: () => onOpenMiniPlayer(),
+    },
+    {
+      label: "Open New Browser Tab (Ctrl+T)",
+      icon: <Plus className="w-4 h-4" />,
+      run: () => onNewTab(),
     },
     {
       label: "Open Equalizer & Audio Output",

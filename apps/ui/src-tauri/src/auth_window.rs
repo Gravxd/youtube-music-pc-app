@@ -99,9 +99,8 @@ async fn save_and_broadcast_session(
 
     save_auth_session(&session)?;
     info!(
-        "Encrypted and saved Google auth session ({} cookies, account={:?}) via Windows DPAPI",
-        session.cookies.len(),
-        session.account_name
+        "Encrypted and saved Google auth session ({} cookies) via Windows DPAPI",
+        session.cookies.len()
     );
 
     // Clear stale empty library cache and reload daemon vault

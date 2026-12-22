@@ -5,20 +5,24 @@ import {
   ListMusic,
   Mic2,
   Sparkles,
+  History,
   Play,
   ArrowUp,
   ArrowDown,
   Loader2,
 } from "lucide-react";
 import { api } from "../api";
-import type { HomeShelf, LyricsResult, PlayerSnapshot, Route, Track } from "../types";
+import type { HistoryEntry, HomeShelf, LyricsResult, PlayerSnapshot, Route, Track } from "../types";
 import { formatArtists, formatDuration } from "../types";
-import { Artwork } from "./HomeView";
+import { Artwork, thumb } from "./HomeView";
+import { usePlaybackPosition } from "../utils/usePlaybackPosition";
+
+export type DrawerTab = "queue" | "recent" | "lyrics" | "related";
 
 interface RightDrawerProps {
-  tab: "queue" | "lyrics" | "related";
+  tab: DrawerTab;
   snapshot: PlayerSnapshot;
-  onChangeTab: (tab: "queue" | "lyrics" | "related") => void;
+  onChangeTab: (tab: DrawerTab) => void;
   onClose: () => void;
   onPlayQueueIndex: (index: number) => void;
   onRemoveQueueItem: (index: number) => void;
@@ -28,6 +32,14 @@ interface RightDrawerProps {
   onPlayTrack: (track: Track) => void;
   onSeek: (secs: number) => void;
   onNavigate: (r: Route) => void;
+}
+
+function formatRelativeTime(unixSecs: number): string {
+  const diff = Math.max(0, Math.floor(Date.now() / 1000) - unixSecs);
+  if (diff < 60) return "Just now";
+  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
+  return `${Math.floor(diff / 86400)}d ago`;
 }
 
 export function RightDrawer({
@@ -48,24 +60,33 @@ export function RightDrawer({
   const [lyricsLoading, setLyricsLoading] = useState(false);
   const [related, setRelated] = useState<HomeShelf[]>([]);
   const [relatedLoading, setRelatedLoading] = useState(false);
-  const [livePosSecs, setLivePosSecs] = useState(snapshot.position_secs);
+  const [recent, setRecent] = useState<HistoryEntry[]>([]);
+  const [recentLoading, setRecentLoading] = useState(false);
   const activeLineRef = useRef<HTMLButtonElement | null>(null);
 
   const track = snapshot.current_track;
   const vid = track?.video_id ?? null;
+  const { position: livePosSecs } = usePlaybackPosition(snapshot, 80, tab === "lyrics");
 
-  // Smooth local clock interpolation between daemon 250ms ticks so synced lyrics hit right on the beat
   useEffect(() => {
-    setLivePosSecs(snapshot.position_secs);
-    if (!snapshot.is_playing || tab !== "lyrics") return;
-    const basePos = snapshot.position_secs;
-    const baseAt = performance.now();
-    const id = window.setInterval(() => {
-      const elapsed = (performance.now() - baseAt) / 1000;
-      setLivePosSecs(basePos + elapsed);
-    }, 80);
-    return () => window.clearInterval(id);
-  }, [snapshot.position_secs, snapshot.is_playing, snapshot.revision, tab]);
+    if (tab !== "recent") return;
+    let active = true;
+    setRecentLoading(true);
+    api
+      .getLocalHistory(60)
+      .then((res) => {
+        if (active) setRecent(res);
+      })
+      .catch(() => {
+        if (active) setRecent([]);
+      })
+      .finally(() => {
+        if (active) setRecentLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [tab, vid]);
 
   useEffect(() => {
     if (tab !== "lyrics" || !vid || !track) return;
@@ -139,10 +160,11 @@ export function RightDrawer({
     <aside className="w-80 xl:w-96 shrink-0 bg-surface-0 border-l border-white/[0.06] flex flex-col overflow-hidden">
       {/* Header tabs */}
       <div className="h-11 px-3 border-b border-white/[0.06] flex items-center justify-between gap-2 shrink-0">
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-0.5 overflow-x-auto">
           {(
             [
               ["queue", "Up Next", ListMusic],
+              ["recent", "Recent", History],
               ["lyrics", "Lyrics", Mic2],
               ["related", "Related", Sparkles],
             ] as const
@@ -150,7 +172,7 @@ export function RightDrawer({
             <button
               key={id}
               onClick={() => onChangeTab(id)}
-              className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium transition-colors ${
+              className={`flex items-center gap-1 px-2 py-1.5 rounded-md text-xs font-medium transition-colors shrink-0 ${
                 tab === id
                   ? "bg-surface-3 text-white"
                   : "text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.04]"
@@ -216,7 +238,7 @@ export function RightDrawer({
                         className="relative w-9 h-9 rounded overflow-hidden shrink-0 bg-surface-2"
                       >
                         <Artwork
-                          src={t.thumbnail_url}
+                          src={thumb(t.thumbnail_url, 96)}
                           className="w-full h-full"
                         />
                         <span className="absolute inset-0 bg-black/50 opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity">
@@ -271,6 +293,61 @@ export function RightDrawer({
                         {t.duration_text ?? formatDuration(t.duration_secs)}
                       </span>
                     </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        {tab === "recent" && (
+          <div className="space-y-2">
+            {recentLoading && recent.length === 0 ? (
+              <div className="flex items-center justify-center py-12 text-zinc-400 gap-2 text-xs">
+                <Loader2 className="w-4 h-4 animate-spin" />
+                <span>Loading history...</span>
+              </div>
+            ) : recent.length === 0 ? (
+              <div className="text-center py-12 text-xs text-zinc-500">
+                Songs you play will appear here.
+              </div>
+            ) : (
+              <div className="space-y-1">
+                {recent.map((entry, idx) => {
+                  const isCurrent = entry.track.video_id === vid;
+                  return (
+                    <button
+                      key={`${entry.track.video_id}-${entry.played_at}-${idx}`}
+                      type="button"
+                      onClick={() => onPlayTrack(entry.track)}
+                      className={`group w-full flex items-center gap-2.5 p-1.5 rounded-lg text-left transition-colors ${
+                        isCurrent
+                          ? "bg-accent/15 border border-accent/30"
+                          : "hover:bg-white/[0.04] border border-transparent"
+                      }`}
+                    >
+                      <div className="relative w-9 h-9 rounded overflow-hidden shrink-0 bg-surface-2">
+                        <Artwork src={thumb(entry.track.thumbnail_url, 96)} className="w-full h-full" />
+                        <span className="absolute inset-0 bg-black/50 opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity">
+                          <Play className="w-3.5 h-3.5 text-white" fill="currentColor" />
+                        </span>
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <div
+                          className={`text-[0.8rem] font-medium truncate ${
+                            isCurrent ? "text-accent" : "text-zinc-100"
+                          }`}
+                        >
+                          {entry.track.title}
+                        </div>
+                        <div className="text-[0.72rem] text-zinc-400 truncate">
+                          {formatArtists(entry.track)}
+                        </div>
+                      </div>
+                      <span className="text-[0.68rem] tabular-nums text-zinc-500 shrink-0 pr-1">
+                        {formatRelativeTime(entry.played_at)}
+                      </span>
+                    </button>
                   );
                 })}
               </div>
@@ -386,7 +463,7 @@ export function RightDrawer({
                         className="w-full flex items-center gap-2.5 p-1.5 rounded-lg hover:bg-white/[0.05] text-left transition-colors"
                       >
                         <Artwork
-                          src={item.thumbnail_url}
+                          src={thumb(item.thumbnail_url, 96)}
                           className={`w-9 h-9 shrink-0 ${
                             item.kind === "artist" ? "rounded-full" : "rounded"
                           }`}

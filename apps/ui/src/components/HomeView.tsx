@@ -1,4 +1,5 @@
-import React, { memo, useEffect, useRef, useState } from "react";
+import React, { createContext, memo, useContext, useEffect, useRef, useState } from "react";
+import { beginTrackDrag, endTrackDrag } from "../utils/dragTrack";
 import {
   AlertCircle,
   ChevronLeft,
@@ -25,6 +26,8 @@ import {
 import { api } from "../api";
 import type { AccountInfo, ArtistRef, HomeShelf, MoodPill, Route, ShelfItem, Track } from "../types";
 import { formatDuration } from "../types";
+
+export const NewTabContext = createContext<((route: Route, title?: string) => void) | null>(null);
 
 export const btnPrimary =
   "inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg bg-accent text-white text-xs font-semibold hover:brightness-110 transition disabled:opacity-50 disabled:pointer-events-none";
@@ -185,6 +188,7 @@ export function ArtistLinks({
   artists: ArtistRef[];
   onNavigate: (r: Route) => void;
 }) {
+  const openInNewTab = useContext(NewTabContext);
   if (artists.length === 0) return <>Unknown Artist</>;
   return (
     <>
@@ -198,6 +202,13 @@ export function ArtistLinks({
                 onClick={(e) => {
                   e.stopPropagation();
                   onNavigate({ name: "artist", browseId });
+                }}
+                onMouseDown={(e) => {
+                  if (e.button === 1 && openInNewTab) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    openInNewTab({ name: "artist", browseId }, artist.name);
+                  }
                 }}
                 className="hover:text-white hover:underline"
               >
@@ -235,6 +246,9 @@ export function TrackRow({
 
   return (
     <div
+      draggable
+      onDragStart={(e) => beginTrackDrag(e, { track })}
+      onDragEnd={endTrackDrag}
       onClick={activate}
       onContextMenu={(e) => onOpenContextMenu(e, track)}
       className={`group flex items-center gap-3 p-1.5 pr-3 rounded-lg cursor-pointer transition-colors ${
@@ -306,6 +320,7 @@ export function MediaCard({
   onPlayTrack,
   onOpenContextMenu,
 }: PlaybackProps & { item: ShelfItem; className?: string }) {
+  const openInNewTab = useContext(NewTabContext);
   const { track } = item;
   const route = track ? null : routeForItem(item);
   const isArtist = route?.name === "artist";
@@ -323,6 +338,15 @@ export function MediaCard({
 
   return (
     <div
+      draggable={Boolean(track)}
+      onDragStart={track ? (e) => beginTrackDrag(e, { track }) : undefined}
+      onDragEnd={track ? endTrackDrag : undefined}
+      onMouseDown={(e) => {
+        if (e.button === 1 && route && openInNewTab) {
+          e.preventDefault();
+          openInNewTab(route, item.title);
+        }
+      }}
       className={`group min-w-0 ${className}`}
       onContextMenu={track ? (e) => onOpenContextMenu(e, track) : undefined}
     >
@@ -702,8 +726,8 @@ export function HomeView({
       {account.signed_in ? (
         <section className="relative overflow-hidden rounded-2xl border border-white/[0.08] bg-[#111114] px-6 py-5">
           <div
-            className="pointer-events-none absolute -top-24 -right-24 w-72 h-72 rounded-full opacity-20 blur-3xl"
-            style={{ background: "radial-gradient(circle, var(--ytm-accent, #ff0033) 0%, transparent 70%)" }}
+            className="pointer-events-none absolute -top-24 -right-24 w-72 h-72 rounded-full opacity-25 blur-3xl transition-colors duration-700"
+            style={{ background: "radial-gradient(circle, rgb(var(--ytm-ambient-rgb, 255 0 51)) 0%, transparent 70%)" }}
           />
           <div className="relative flex flex-wrap items-center justify-between gap-4">
             <div className="flex items-center gap-4 min-w-0">
@@ -763,8 +787,8 @@ export function HomeView({
       ) : (
         <section className="relative overflow-hidden rounded-2xl border border-white/[0.08] bg-[#111114] p-6">
           <div
-            className="pointer-events-none absolute -top-24 -right-24 w-80 h-80 rounded-full opacity-20 blur-3xl"
-            style={{ background: "radial-gradient(circle, var(--ytm-accent, #ff0033) 0%, transparent 70%)" }}
+            className="pointer-events-none absolute -top-24 -right-24 w-80 h-80 rounded-full opacity-25 blur-3xl transition-colors duration-700"
+            style={{ background: "radial-gradient(circle, rgb(var(--ytm-ambient-rgb, 255 0 51)) 0%, transparent 70%)" }}
           />
           <div className="relative flex flex-wrap items-center justify-between gap-6">
             <div className="space-y-3 max-w-xl">

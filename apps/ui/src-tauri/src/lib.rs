@@ -6,21 +6,26 @@ use futures_util::StreamExt;
 use serde::Serialize;
 use std::path::PathBuf;
 use std::process::Command;
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_opener::OpenerExt;
 use updater::{UpdateState, UpdaterManager, CURRENT_VERSION, GITHUB_REPO_URL};
 use ytmusic_core::audio_devices::list_output_devices;
-use ytmusic_core::config::AppConfig;
+use ytmusic_core::config::{AppConfig, WindowBounds};
 use ytmusic_core::db::AppDb;
 use ytmusic_core::innertube::InnerTubeClient;
 use ytmusic_core::ipc::{DaemonCommand, DAEMON_IPC_ADDR, IPC_TOKEN_HEADER};
 use ytmusic_core::logging::init_logging;
 use ytmusic_core::models::{
-    AccountInfo, ArtistDetail, AudioDeviceInfo, HomeFeed, HomeShelf, LikeStatus, LyricsResult,
-    PlayerSnapshot, PlaylistDetail, PlaylistSummary, SearchResults, ShelfItem, Track,
+    AccountInfo, ArtistDetail, AudioDeviceInfo, HistoryEntry, HomeFeed, HomeShelf, LikeStatus,
+    ListeningStats, LyricsResult, PlaybackProgress, PlayerSnapshot, PlaylistDetail,
+    PlaylistSummary, ScrobblerStatus, SearchResults, ShelfItem, Track,
+};
+use ytmusic_core::scrobbler::{
+    lastfm_get_session, lastfm_get_token, listenbrainz_validate_token,
 };
 use ytmusic_core::secrets::{
-    clear_auth_session, load_auth_session, load_or_create_ipc_token, read_ipc_token, vault_path,
+    clear_auth_session, load_auth_session, load_or_create_ipc_token, load_scrobbler_credentials,
+    read_ipc_token, save_scrobbler_credentials, scrobbler_vault_path, vault_path,
 };
 use tracing::{info, warn};
 
@@ -141,6 +146,7 @@ fn ensure_daemon_running() {
 }
 
 fn start_daemon_sse_bridge(app: AppHandle) {
+    let app_snap = app.clone();
     tauri::async_runtime::spawn(async move {
         let client = reqwest::Client::builder().build().unwrap_or_default();
         loop {
@@ -169,17 +175,57 @@ fn start_daemon_sse_bridge(app: AppHandle) {
                             if let Some(json_str) = line.strip_prefix("data:") {
                                 let trimmed = json_str.trim();
                                 if let Ok(snap) = serde_json::from_str::<PlayerSnapshot>(trimmed) {
-                                    let _ = app.emit("daemon-snapshot", snap);
+                                    let _ = app_snap.emit("daemon-snapshot", snap);
                                 }
                             }
                         }
                     }
                 }
                 _ => {
-                    let _ = app.emit("daemon-snapshot", PlayerSnapshot::default());
+                    let _ = app_snap.emit("daemon-snapshot", PlayerSnapshot::default());
                 }
             }
             tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+        }
+    });
+
+    // Separate lightweight playback progress drift-correction stream (~75 bytes every 2s while playing)
+    tauri::async_runtime::spawn(async move {
+        let client = reqwest::Client::builder().build().unwrap_or_default();
+        loop {
+            let Some(token) = read_ipc_token().or_else(|| load_or_create_ipc_token().ok()) else {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                continue;
+            };
+            let req = client
+                .get(format!("http://{DAEMON_IPC_ADDR}/progress"))
+                .header(IPC_TOKEN_HEADER, token)
+                .send()
+                .await;
+
+            if let Ok(resp) = req {
+                if resp.status().is_success() {
+                    let mut stream = resp.bytes_stream();
+                    let mut buf = String::new();
+                    while let Some(chunk_res) = stream.next().await {
+                        let Ok(bytes) = chunk_res else {
+                            break;
+                        };
+                        buf.push_str(&String::from_utf8_lossy(&bytes));
+                        while let Some(pos) = buf.find('\n') {
+                            let line = buf[..pos].trim().to_string();
+                            buf.drain(..=pos);
+                            if let Some(json_str) = line.strip_prefix("data:") {
+                                let trimmed = json_str.trim();
+                                if let Ok(prog) = serde_json::from_str::<PlaybackProgress>(trimmed) {
+                                    let _ = app.emit("daemon-progress", prog);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         }
     });
 }
@@ -249,6 +295,7 @@ struct VaultStatus {
     dpapi_encrypted: bool,
     vault_exists: bool,
     vault_path: String,
+    scrobbler_vault_path: String,
     ipc_endpoint: String,
     origin_header_blocked: bool,
 }
@@ -260,6 +307,7 @@ fn get_vault_status() -> VaultStatus {
         dpapi_encrypted: cfg!(windows),
         vault_exists: vp.exists(),
         vault_path: vp.to_string_lossy().to_string(),
+        scrobbler_vault_path: scrobbler_vault_path().to_string_lossy().to_string(),
         ipc_endpoint: format!("http://{DAEMON_IPC_ADDR}"),
         origin_header_blocked: true,
     }
@@ -677,6 +725,290 @@ async fn remove_from_playlist(
 }
 
 #[tauri::command]
+async fn move_playlist_item(
+    playlist_id: String,
+    set_video_id: String,
+    successor_set_video_id: Option<String>,
+) -> Result<(), String> {
+    let client = build_innertube()?;
+    client
+        .move_playlist_item(
+            &playlist_id,
+            &set_video_id,
+            successor_set_video_id.as_deref(),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Ok(db) = AppDb::open() {
+        let _ = db.invalidate_cache_prefix("playlist:");
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn get_local_history(limit: Option<usize>) -> Result<Vec<HistoryEntry>, String> {
+    let db = AppDb::open().map_err(|e| e.to_string())?;
+    db.list_local_history_entries(limit.unwrap_or(60).min(200))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_listening_stats(days: Option<i64>) -> Result<ListeningStats, String> {
+    let db = AppDb::open().map_err(|e| e.to_string())?;
+    db.get_listening_stats(days).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_current_artwork_data_url() -> Result<Option<String>, String> {
+    let Some(token) = read_ipc_token() else {
+        return Ok(None);
+    };
+    let resp = match ipc_client()
+        .get(format!("http://{DAEMON_IPC_ADDR}/artwork/current"))
+        .header(IPC_TOKEN_HEADER, token)
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => r,
+        _ => return Ok(None),
+    };
+    let ct = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("image/jpeg")
+        .to_string();
+    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    let encoded = base64_encode(&bytes);
+    Ok(Some(format!("data:{ct};base64,{encoded}")))
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut i = 0;
+    while i < input.len() {
+        let b0 = input[i] as u32;
+        let b1 = if i + 1 < input.len() { input[i + 1] as u32 } else { 0 };
+        let b2 = if i + 2 < input.len() { input[i + 2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        out.push(if i + 1 < input.len() {
+            TABLE[((triple >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if i + 2 < input.len() {
+            TABLE[(triple & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        i += 3;
+    }
+    out
+}
+
+// --- Scrobbling (DPAPI Encrypted Vault) ---
+
+#[tauri::command]
+fn get_scrobbler_status() -> ScrobblerStatus {
+    load_scrobbler_credentials()
+        .unwrap_or_default()
+        .status()
+}
+
+#[tauri::command]
+async fn connect_listenbrainz(token: String) -> Result<ScrobblerStatus, String> {
+    let username = listenbrainz_validate_token(&token)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut creds = load_scrobbler_credentials().unwrap_or_default();
+    creds.listenbrainz_token = Some(token.trim().to_string());
+    creds.listenbrainz_username = Some(username);
+    save_scrobbler_credentials(&creds).map_err(|e| e.to_string())?;
+    let mut cfg = AppConfig::load_or_default().unwrap_or_default();
+    cfg.scrobble_listenbrainz_enabled = true;
+    let _ = cfg.save();
+    let _ = send_daemon_cmd_internal(DaemonCommand::ReloadConfig).await;
+    let _ = send_daemon_cmd_internal(DaemonCommand::ReloadScrobblers).await;
+    Ok(creds.status())
+}
+
+#[tauri::command]
+async fn disconnect_listenbrainz() -> Result<ScrobblerStatus, String> {
+    let mut creds = load_scrobbler_credentials().unwrap_or_default();
+    creds.listenbrainz_token = None;
+    creds.listenbrainz_username = None;
+    save_scrobbler_credentials(&creds).map_err(|e| e.to_string())?;
+    let mut cfg = AppConfig::load_or_default().unwrap_or_default();
+    cfg.scrobble_listenbrainz_enabled = false;
+    let _ = cfg.save();
+    let _ = send_daemon_cmd_internal(DaemonCommand::ReloadConfig).await;
+    let _ = send_daemon_cmd_internal(DaemonCommand::ReloadScrobblers).await;
+    Ok(creds.status())
+}
+
+#[tauri::command]
+async fn start_lastfm_auth(
+    app: AppHandle,
+    api_key: String,
+    api_secret: String,
+) -> Result<String, String> {
+    let key = api_key.trim().to_string();
+    let secret = api_secret.trim().to_string();
+    if key.is_empty() || secret.is_empty() {
+        return Err("Enter both Last.fm API Key and Shared Secret".to_string());
+    }
+    let token = lastfm_get_token(&key, &secret)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut creds = load_scrobbler_credentials().unwrap_or_default();
+    creds.lastfm_api_key = Some(key.clone());
+    creds.lastfm_api_secret = Some(secret);
+    save_scrobbler_credentials(&creds).map_err(|e| e.to_string())?;
+
+    let auth_url = format!("https://www.last.fm/api/auth/?api_key={key}&token={token}");
+    let _ = app.opener().open_url(&auth_url, None::<&str>);
+    Ok(token)
+}
+
+#[tauri::command]
+async fn complete_lastfm_auth(token: String) -> Result<ScrobblerStatus, String> {
+    let mut creds = load_scrobbler_credentials().map_err(|e| e.to_string())?;
+    let key = creds
+        .lastfm_api_key
+        .clone()
+        .ok_or_else(|| "Missing saved Last.fm API key".to_string())?;
+    let secret = creds
+        .lastfm_api_secret
+        .clone()
+        .ok_or_else(|| "Missing saved Last.fm API secret".to_string())?;
+    let (session_key, username) = lastfm_get_session(&key, &secret, &token)
+        .await
+        .map_err(|e| e.to_string())?;
+    creds.lastfm_session_key = Some(session_key);
+    creds.lastfm_username = Some(username);
+    save_scrobbler_credentials(&creds).map_err(|e| e.to_string())?;
+    let mut cfg = AppConfig::load_or_default().unwrap_or_default();
+    cfg.scrobble_lastfm_enabled = true;
+    let _ = cfg.save();
+    let _ = send_daemon_cmd_internal(DaemonCommand::ReloadConfig).await;
+    let _ = send_daemon_cmd_internal(DaemonCommand::ReloadScrobblers).await;
+    Ok(creds.status())
+}
+
+#[tauri::command]
+async fn save_lastfm_session(
+    api_key: String,
+    api_secret: String,
+    session_key: String,
+    username: Option<String>,
+) -> Result<ScrobblerStatus, String> {
+    let key = api_key.trim().to_string();
+    let secret = api_secret.trim().to_string();
+    let sk = session_key.trim().to_string();
+    if key.is_empty() || secret.is_empty() || sk.is_empty() {
+        return Err("API key, shared secret, and session key are required".to_string());
+    }
+    let mut creds = load_scrobbler_credentials().unwrap_or_default();
+    creds.lastfm_api_key = Some(key);
+    creds.lastfm_api_secret = Some(secret);
+    creds.lastfm_session_key = Some(sk);
+    creds.lastfm_username = username
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or(Some("Last.fm User".to_string()));
+    save_scrobbler_credentials(&creds).map_err(|e| e.to_string())?;
+    let mut cfg = AppConfig::load_or_default().unwrap_or_default();
+    cfg.scrobble_lastfm_enabled = true;
+    let _ = cfg.save();
+    let _ = send_daemon_cmd_internal(DaemonCommand::ReloadConfig).await;
+    let _ = send_daemon_cmd_internal(DaemonCommand::ReloadScrobblers).await;
+    Ok(creds.status())
+}
+
+#[tauri::command]
+async fn disconnect_lastfm() -> Result<ScrobblerStatus, String> {
+    let mut creds = load_scrobbler_credentials().unwrap_or_default();
+    creds.lastfm_api_key = None;
+    creds.lastfm_api_secret = None;
+    creds.lastfm_session_key = None;
+    creds.lastfm_username = None;
+    save_scrobbler_credentials(&creds).map_err(|e| e.to_string())?;
+    let mut cfg = AppConfig::load_or_default().unwrap_or_default();
+    cfg.scrobble_lastfm_enabled = false;
+    let _ = cfg.save();
+    let _ = send_daemon_cmd_internal(DaemonCommand::ReloadConfig).await;
+    let _ = send_daemon_cmd_internal(DaemonCommand::ReloadScrobblers).await;
+    Ok(creds.status())
+}
+
+// --- Mini-Player Always-on-Top Window ---
+
+#[tauri::command]
+async fn open_mini_player(app: AppHandle) -> Result<(), String> {
+    if let Some(existing) = app.get_webview_window("mini") {
+        let _ = existing.show();
+        let _ = existing.unminimize();
+        let _ = existing.set_always_on_top(true);
+        let _ = existing.set_focus();
+        return Ok(());
+    }
+
+    let builder = WebviewWindowBuilder::new(
+        &app,
+        "mini",
+        WebviewUrl::App("index.html?mode=mini".into()),
+    )
+    .title("YTM Desktop — Mini Player")
+    .inner_size(368.0, 128.0)
+    .min_inner_size(340.0, 118.0)
+    .resizable(false)
+    .decorations(false)
+    .always_on_top(true)
+    .shadow(true)
+    .drag_and_drop(false)
+    .focused(true);
+
+    let win = builder.build().map_err(|e| e.to_string())?;
+
+    // Position neatly in bottom-right of primary monitor on launch
+    if let Ok(Some(mon)) = win.primary_monitor() {
+        let scale = mon.scale_factor().max(1.0);
+        let mon_pos = mon.position();
+        let mon_w = (mon.size().width as f64) / scale;
+        let mon_h = (mon.size().height as f64) / scale;
+        let x = (mon_pos.x as f64) / scale + (mon_w - 368.0 - 24.0).max(16.0);
+        let y = (mon_pos.y as f64) / scale + (mon_h - 128.0 - 72.0).max(16.0);
+        let _ = win.set_position(tauri::LogicalPosition::new(x, y));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn close_mini_player(app: AppHandle) {
+    if let Some(win) = app.get_webview_window("mini") {
+        let _ = win.close();
+    }
+}
+
+#[tauri::command]
+fn restore_main_from_mini(app: AppHandle) {
+    if let Some(main_win) = app.get_webview_window("main") {
+        let _ = main_win.show();
+        let _ = main_win.unminimize();
+        let _ = main_win.set_focus();
+    }
+    if let Some(mini_win) = app.get_webview_window("mini") {
+        let _ = mini_win.close();
+    }
+}
+
+#[tauri::command]
 async fn set_artist_subscription(channel_id: String, subscribe: bool) -> Result<(), String> {
     let client = build_innertube()?;
     client
@@ -694,14 +1026,18 @@ fn get_config() -> Result<AppConfig, String> {
 
 #[tauri::command]
 async fn save_config(mut config: AppConfig) -> Result<(), String> {
-    // Preserve live volume/mute managed by the background daemon so saving unrelated settings
-    // never reverts volume changes made via PlayerBar, hotkeys, or Stream Deck.
+    // Preserve live volume/mute managed by the background daemon and saved window bounds
+    // so saving unrelated settings never overwrites them.
+    let disk = AppConfig::load_or_default().ok();
     if let Some(snap) = fetch_daemon_status().await {
         config.volume = snap.volume;
         config.muted = snap.muted;
-    } else if let Ok(disk) = AppConfig::load_or_default() {
-        config.volume = disk.volume;
-        config.muted = disk.muted;
+    } else if let Some(ref d) = disk {
+        config.volume = d.volume;
+        config.muted = d.muted;
+    }
+    if config.window_bounds.is_none() {
+        config.window_bounds = disk.and_then(|d| d.window_bounds);
     }
     sync_windows_startup(config.launch_on_startup);
     config.save().map_err(|e| e.to_string())?;
@@ -949,18 +1285,52 @@ pub fn run() {
             }
         }))
         .setup(|app| {
-            // Scale initial window comfortably to the active monitor (Spotify-style desktop footprint)
+            // Restore previous window size/position if valid on a connected monitor,
+            // otherwise scale comfortably to the active monitor (Spotify-style desktop footprint).
             if let Some(win) = app.get_webview_window("main") {
-                if let Ok(Some(mon)) = win.current_monitor().or_else(|_| win.primary_monitor()) {
-                    let scale = mon.scale_factor().max(1.0);
-                    let mon_w = (mon.size().width as f64) / scale;
-                    let mon_h = (mon.size().height as f64) / scale;
-                    let max_w = (mon_w - 48.0).max(1000.0);
-                    let max_h = (mon_h - 72.0).max(640.0);
-                    let target_w = (mon_w * 0.84).clamp(1280.0, 2160.0).min(max_w);
-                    let target_h = (mon_h * 0.86).clamp(800.0, 1260.0).min(max_h);
-                    let _ = win.set_size(tauri::LogicalSize::new(target_w, target_h));
-                    let _ = win.center();
+                let saved_bounds = AppConfig::load_or_default()
+                    .ok()
+                    .and_then(|c| c.window_bounds);
+                let mut restored = false;
+
+                if let Some(bounds) = saved_bounds {
+                    let valid_size = bounds.width >= 960 && bounds.height >= 600;
+                    let on_screen = win
+                        .available_monitors()
+                        .ok()
+                        .is_some_and(|mons| {
+                            mons.iter().any(|m| {
+                                let mp = m.position();
+                                let ms = m.size();
+                                let right = mp.x + ms.width as i32;
+                                let bottom = mp.y + ms.height as i32;
+                                let cx = bounds.x + (bounds.width as i32) / 2;
+                                let cy = bounds.y + 40;
+                                cx >= mp.x && cx <= right && cy >= mp.y && cy <= bottom
+                            })
+                        });
+                    if valid_size && on_screen {
+                        let _ = win.set_size(tauri::PhysicalSize::new(bounds.width, bounds.height));
+                        let _ = win.set_position(tauri::PhysicalPosition::new(bounds.x, bounds.y));
+                        if bounds.maximized {
+                            let _ = win.maximize();
+                        }
+                        restored = true;
+                    }
+                }
+
+                if !restored {
+                    if let Ok(Some(mon)) = win.current_monitor().or_else(|_| win.primary_monitor()) {
+                        let scale = mon.scale_factor().max(1.0);
+                        let mon_w = (mon.size().width as f64) / scale;
+                        let mon_h = (mon.size().height as f64) / scale;
+                        let max_w = (mon_w - 48.0).max(1000.0);
+                        let max_h = (mon_h - 72.0).max(640.0);
+                        let target_w = (mon_w * 0.84).clamp(1280.0, 2160.0).min(max_w);
+                        let target_h = (mon_h * 0.86).clamp(800.0, 1260.0).min(max_h);
+                        let _ = win.set_size(tauri::LogicalSize::new(target_w, target_h));
+                        let _ = win.center();
+                    }
                 }
             }
             // Safety fallback: reveal window even if WebView startup takes longer than expected
@@ -976,14 +1346,27 @@ pub fn run() {
             });
             ensure_daemon_running();
             start_daemon_sse_bridge(app.handle().clone());
-            // Keep Google's short-lived rotating __Secure-*PSIDTS cookies fresh while UI is open
+            // Smart cookie freshness check: every 25 minutes, verify in pure Rust whether the
+            // session is still valid, and only spin up the hidden WebView2 if rotation is needed.
             let app_refresh = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                let mut interval = tokio::time::interval(std::time::Duration::from_secs(480));
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(25 * 60));
                 interval.tick().await; // skip immediate tick
                 loop {
                     interval.tick().await;
-                    let _ = auth_window::silent_refresh_cookies(&app_refresh).await;
+                    let Ok(Some(sess)) = load_auth_session() else {
+                        continue;
+                    };
+                    let still_valid = InnerTubeClient::new(Some(sess))
+                        .ok()
+                        .map(|c| async move { c.get_account_info().await.is_ok_and(|i| i.signed_in) });
+                    let is_ok = match still_valid {
+                        Some(fut) => fut.await,
+                        None => false,
+                    };
+                    if !is_ok {
+                        let _ = auth_window::silent_refresh_cookies(&app_refresh).await;
+                    }
                 }
             });
             // Keep an already-installed Stream Deck plugin silently in sync across app updates
@@ -1009,6 +1392,31 @@ pub fn run() {
         .on_window_event(|window, event| {
             if window.label() == "main" {
                 if let tauri::WindowEvent::CloseRequested { .. } = event {
+                    // Save current window bounds cleanly when closing (ignore minimized sentinel coords)
+                    let is_min = window.is_minimized().unwrap_or(false);
+                    if !is_min {
+                        let maximized = window.is_maximized().unwrap_or(false);
+                        if let (Ok(pos), Ok(size)) = (window.outer_position(), window.inner_size()) {
+                            if size.width >= 960 && size.height >= 600 && pos.x > -10_000 {
+                                if let Ok(mut cfg) = AppConfig::load_or_default() {
+                                    cfg.window_bounds = Some(WindowBounds {
+                                        x: pos.x,
+                                        y: pos.y,
+                                        width: size.width,
+                                        height: size.height,
+                                        maximized,
+                                    });
+                                    let _ = cfg.save();
+                                }
+                            }
+                        }
+                    }
+
+                    // Close mini-player if open so UI process exits cleanly
+                    if let Some(mini) = window.app_handle().get_webview_window("mini") {
+                        let _ = mini.close();
+                    }
+
                     // When close_to_tray is enabled, the UI process exits cleanly (0 MB UI RAM!)
                     // while ytmusic-background keeps playing audio uninterrupted in the tray.
                     let cfg = AppConfig::load_or_default().unwrap_or_default();
@@ -1035,6 +1443,9 @@ pub fn run() {
             get_library_albums,
             get_library_artists,
             get_history,
+            get_local_history,
+            get_listening_stats,
+            get_current_artwork_data_url,
             get_playlist,
             get_playlist_continuation,
             get_artist,
@@ -1049,7 +1460,18 @@ pub fn run() {
             delete_playlist,
             add_to_playlist,
             remove_from_playlist,
+            move_playlist_item,
             set_artist_subscription,
+            get_scrobbler_status,
+            connect_listenbrainz,
+            disconnect_listenbrainz,
+            start_lastfm_auth,
+            complete_lastfm_auth,
+            save_lastfm_session,
+            disconnect_lastfm,
+            open_mini_player,
+            close_mini_player,
+            restore_main_from_mini,
             get_config,
             save_config,
             list_audio_devices,

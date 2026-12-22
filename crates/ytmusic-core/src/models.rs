@@ -236,7 +236,11 @@ pub struct StreamInfo {
     pub user_agent: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+fn default_playback_speed() -> f32 {
+    1.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlayerSnapshot {
     pub daemon_running: bool,
     pub is_playing: bool,
@@ -259,5 +263,115 @@ pub struct PlayerSnapshot {
     pub last_error: Option<String>,
     #[serde(default)]
     pub queue_notice: Option<String>,
+    #[serde(default = "default_playback_speed")]
+    pub playback_speed: f32,
+    #[serde(default)]
+    pub sleep_timer_ends_at: Option<i64>,
+    #[serde(default)]
+    pub sleep_timer_end_of_track: bool,
+    #[serde(default)]
+    pub crossfade_secs: u8,
     pub revision: u64,
+}
+
+impl Default for PlayerSnapshot {
+    fn default() -> Self {
+        Self {
+            daemon_running: false,
+            is_playing: false,
+            is_buffering: false,
+            current_track: None,
+            position_secs: 0.0,
+            duration_secs: 0.0,
+            volume: 0.75,
+            muted: false,
+            shuffle: false,
+            repeat: RepeatMode::Off,
+            autoplay: true,
+            queue: Vec::new(),
+            queue_index: None,
+            codec_label: None,
+            bitrate_kbps: None,
+            resolver_label: None,
+            loudness_db: None,
+            output_device: None,
+            last_error: None,
+            queue_notice: None,
+            playback_speed: 1.0,
+            sleep_timer_ends_at: None,
+            sleep_timer_end_of_track: false,
+            crossfade_secs: 0,
+            revision: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlaybackProgress {
+    pub position_secs: f64,
+    pub duration_secs: f64,
+    pub is_playing: bool,
+    pub playback_speed: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SavedSessionState {
+    pub queue: Vec<Track>,
+    pub original_queue: Vec<Track>,
+    pub index: Option<usize>,
+    pub position_secs: f64,
+    pub shuffle: bool,
+    pub repeat: RepeatMode,
+    pub autoplay: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistoryEntry {
+    pub track: Track,
+    pub played_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TopTrackStat {
+    pub track: Track,
+    pub play_count: u64,
+    pub total_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TopArtistStat {
+    pub name: String,
+    pub browse_id: Option<String>,
+    pub thumbnail_url: Option<String>,
+    pub play_count: u64,
+    pub total_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DailyPlayStat {
+    pub date: String,
+    pub play_count: u64,
+    pub duration_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ListeningStats {
+    pub total_plays: u64,
+    pub total_duration_secs: u64,
+    pub unique_tracks: u64,
+    pub unique_artists: u64,
+    pub top_tracks: Vec<TopTrackStat>,
+    pub top_artists: Vec<TopArtistStat>,
+    pub daily_plays: Vec<DailyPlayStat>,
+    pub peak_hour: Option<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ScrobblerStatus {
+    pub lastfm_connected: bool,
+    pub lastfm_username: Option<String>,
+    pub lastfm_has_keys: bool,
+    pub listenbrainz_connected: bool,
+    pub listenbrainz_username: Option<String>,
+    pub dpapi_encrypted: bool,
 }

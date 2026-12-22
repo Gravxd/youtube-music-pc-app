@@ -1,5 +1,17 @@
 import React, { memo, useCallback, useEffect, useMemo, useState } from "react";
-import { Clock, Heart, ListMusic, Loader2, Pause, Play, Search, SearchX, Shuffle, Trash2 } from "lucide-react";
+import {
+  Clock,
+  GripVertical,
+  Heart,
+  ListMusic,
+  Loader2,
+  Pause,
+  Play,
+  Search,
+  SearchX,
+  Shuffle,
+  Trash2,
+} from "lucide-react";
 import { api } from "../api";
 import type { LikeStatus, Route, Track } from "../types";
 import { formatArtists, formatDuration } from "../types";
@@ -20,6 +32,7 @@ import {
   togglePlay,
   useLoader,
 } from "./HomeView";
+import { beginTrackDrag, endTrackDrag, getActiveDraggedTrack } from "../utils/dragTrack";
 
 const ROW_GRID =
   "grid items-center gap-3 px-3 grid-cols-[1.75rem_minmax(0,1fr)_1.75rem_3rem] xl:grid-cols-[1.75rem_minmax(0,3fr)_minmax(0,2fr)_1.75rem_3rem]";
@@ -27,6 +40,9 @@ const ROW_GRID =
 interface TableRowProps {
   track: Track;
   index: number;
+  playlistId?: string;
+  reorderable: boolean;
+  dropEdge: "top" | "bottom" | null;
   likeStatus: LikeStatus;
   isCurrent: boolean;
   isPlaying: boolean;
@@ -34,11 +50,17 @@ interface TableRowProps {
   onToggleLike: (track: Track, status: LikeStatus) => void;
   onNavigate: (r: Route) => void;
   onContextMenu: (e: React.MouseEvent, track: Track) => void;
+  onDragOverRow: (e: React.DragEvent, index: number) => void;
+  onDragLeaveRow: (index: number) => void;
+  onDropRow: (e: React.DragEvent, index: number) => void;
 }
 
 const TableRow = memo(function TableRow({
   track,
   index,
+  playlistId,
+  reorderable,
+  dropEdge,
   likeStatus,
   isCurrent,
   isPlaying,
@@ -46,6 +68,9 @@ const TableRow = memo(function TableRow({
   onToggleLike,
   onNavigate,
   onContextMenu,
+  onDragOverRow,
+  onDragLeaveRow,
+  onDropRow,
 }: TableRowProps) {
   const liked = likeStatus === "liked";
   const albumId = track.album?.browse_id;
@@ -53,11 +78,29 @@ const TableRow = memo(function TableRow({
 
   return (
     <div
+      draggable
+      onDragStart={(e) =>
+        beginTrackDrag(e, {
+          track,
+          sourcePlaylistId: playlistId,
+          sourceIndex: index,
+        })
+      }
+      onDragEnd={endTrackDrag}
+      onDragOver={(e) => reorderable && onDragOverRow(e, index)}
+      onDragLeave={() => reorderable && onDragLeaveRow(index)}
+      onDrop={(e) => reorderable && onDropRow(e, index)}
       onClick={activate}
       onContextMenu={(e) => onContextMenu(e, track)}
       style={{ contentVisibility: "auto", containIntrinsicSize: "auto 3.25rem" }}
-      className={`group h-[3.25rem] rounded-lg cursor-pointer transition-colors ${ROW_GRID} ${
+      className={`group h-[3.25rem] rounded-lg cursor-pointer transition-colors relative ${ROW_GRID} ${
         isCurrent ? "bg-white/[0.06]" : "hover:bg-white/[0.04]"
+      } ${
+        dropEdge === "top"
+          ? "border-t-2 border-accent"
+          : dropEdge === "bottom"
+            ? "border-b-2 border-accent"
+            : "border-t-2 border-b-2 border-transparent"
       }`}
     >
       <button
@@ -71,7 +114,7 @@ const TableRow = memo(function TableRow({
         <span className="group-hover:hidden group-focus-within:hidden">
           {isCurrent ? <PlayingBars paused={!isPlaying} /> : index + 1}
         </span>
-        <span className="hidden group-hover:block group-focus-within:block text-white">
+        <span className="hidden group-hover:flex group-focus-within:flex items-center justify-center text-white">
           {isPlaying ? (
             <Pause className="w-3.5 h-3.5" fill="currentColor" />
           ) : (
@@ -81,6 +124,12 @@ const TableRow = memo(function TableRow({
       </button>
 
       <div className="flex items-center gap-3 min-w-0">
+        {reorderable && (
+          <GripVertical
+            className="w-3.5 h-3.5 text-zinc-600 group-hover:text-zinc-400 shrink-0 cursor-grab -ml-1 hidden sm:block"
+            aria-hidden
+          />
+        )}
         <Artwork src={thumb(track.thumbnail_url, 96)} className="w-9 h-9 rounded shrink-0" />
         <div className="min-w-0">
           <div className="flex items-center gap-1.5">
@@ -138,6 +187,8 @@ export function TrackTable({
   tracks,
   filter = "",
   playlistId,
+  reorderable = false,
+  onReorder,
   currentVideoId,
   isPlaying,
   onNavigate,
@@ -148,6 +199,8 @@ export function TrackTable({
   tracks: Track[];
   filter?: string;
   playlistId?: string;
+  reorderable?: boolean;
+  onReorder?: (fromIndex: number, toIndex: number) => void;
   currentVideoId: string | null;
   isPlaying: boolean;
   onNavigate: (r: Route) => void;
@@ -156,6 +209,9 @@ export function TrackTable({
   onNotify: (msg: string) => void;
 }) {
   const [likes, setLikes] = useState<Record<string, LikeStatus>>({});
+  const [dropIndicator, setDropIndicator] = useState<{ index: number; edge: "top" | "bottom" } | null>(null);
+
+  const canReorder = reorderable && !filter.trim() && Boolean(onReorder) && Boolean(playlistId);
 
   const rows = useMemo(() => {
     const needle = filter.trim().toLowerCase();
@@ -173,22 +229,72 @@ export function TrackTable({
     [tracks, onPlayTrack]
   );
 
+  // Instant optimistic Like/Unlike with rollback on failure
   const toggleLike = useCallback(
     (track: Track, status: LikeStatus) => {
       const id = track.video_id;
-      const previous: LikeStatus = status === "liked" ? "indifferent" : "liked";
+      const previous: LikeStatus = likes[id] ?? track.like_status;
       setLikes((prev) => ({ ...prev, [id]: status }));
       api.setLikeStatus(id, status).catch((err: unknown) => {
-        setLikes((prev) => ({ ...prev, [id]: previous }));
+        setLikes((prev) => (prev[id] === status ? { ...prev, [id]: previous } : prev));
         onNotify(String(err));
       });
     },
-    [onNotify]
+    [likes, onNotify]
   );
 
   const openContextMenu = useCallback(
     (e: React.MouseEvent, track: Track) => onOpenContextMenu(e, track, playlistId),
     [onOpenContextMenu, playlistId]
+  );
+
+  const handleDragOverRow = useCallback(
+    (e: React.DragEvent, idx: number) => {
+      const dragged = getActiveDraggedTrack();
+      if (!canReorder || !dragged || dragged.sourcePlaylistId !== playlistId) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "move";
+      const rect = e.currentTarget.getBoundingClientRect();
+      const edge = e.clientY - rect.top < rect.height / 2 ? "top" : "bottom";
+      setDropIndicator((prev) =>
+        prev?.index === idx && prev.edge === edge ? prev : { index: idx, edge }
+      );
+    },
+    [canReorder, playlistId]
+  );
+
+  const handleDragLeaveRow = useCallback((idx: number) => {
+    setDropIndicator((prev) => (prev?.index === idx ? null : prev));
+  }, []);
+
+  const handleDropRow = useCallback(
+    (e: React.DragEvent, idx: number) => {
+      e.preventDefault();
+      const dragged = getActiveDraggedTrack();
+      const rect = e.currentTarget.getBoundingClientRect();
+      const edge = e.clientY - rect.top < rect.height / 2 ? "top" : "bottom";
+      setDropIndicator(null);
+      endTrackDrag();
+
+      if (
+        !canReorder ||
+        !onReorder ||
+        !dragged ||
+        dragged.sourcePlaylistId !== playlistId ||
+        dragged.sourceIndex === undefined
+      ) {
+        return;
+      }
+
+      const from = dragged.sourceIndex;
+      let to = edge === "top" ? idx : idx + 1;
+      if (from < to) to -= 1;
+      to = Math.max(0, Math.min(tracks.length - 1, to));
+      if (from !== to) {
+        onReorder(from, to);
+      }
+    },
+    [canReorder, onReorder, playlistId, tracks.length]
   );
 
   if (rows.length === 0) {
@@ -221,6 +327,9 @@ export function TrackTable({
             key={`${track.set_video_id ?? track.video_id}-${index}`}
             track={track}
             index={index}
+            playlistId={playlistId}
+            reorderable={canReorder}
+            dropEdge={dropIndicator?.index === index ? dropIndicator.edge : null}
             likeStatus={likes[track.video_id] ?? track.like_status}
             isCurrent={isCurrent}
             isPlaying={isCurrent && isPlaying}
@@ -228,6 +337,9 @@ export function TrackTable({
             onToggleLike={toggleLike}
             onNavigate={onNavigate}
             onContextMenu={openContextMenu}
+            onDragOverRow={handleDragOverRow}
+            onDragLeaveRow={handleDragLeaveRow}
+            onDropRow={handleDropRow}
           />
         );
       })}
@@ -244,6 +356,7 @@ export function PlaylistView({
   onOpenContextMenu,
   onNotify,
   onPlaylistsChanged,
+  onTitleResolved,
 }: {
   browseId: string;
   currentVideoId: string | null;
@@ -253,6 +366,7 @@ export function PlaylistView({
   onOpenContextMenu: (e: React.MouseEvent, track: Track, playlistId?: string) => void;
   onNotify: (msg: string) => void;
   onPlaylistsChanged: () => void;
+  onTitleResolved?: (title: string) => void;
 }) {
   const { data: detail, error, loading, reload, setData } = useLoader(
     (force) => api.getPlaylist(browseId, force),
@@ -267,6 +381,43 @@ export function PlaylistView({
     setFilter("");
     setConfirmDelete(false);
   }, [browseId]);
+
+  useEffect(() => {
+    if (detail?.title) {
+      onTitleResolved?.(detail.title);
+    }
+  }, [detail?.title, onTitleResolved]);
+
+  const handleReorder = useCallback(
+    async (fromIdx: number, toIdx: number) => {
+      if (!detail || !detail.is_editable) return;
+      const prevTracks = detail.tracks;
+      const moved = prevTracks[fromIdx];
+      if (!moved?.set_video_id) {
+        onNotify("This track can't be reordered right now — try refreshing the playlist.");
+        return;
+      }
+
+      const nextTracks = [...prevTracks];
+      nextTracks.splice(fromIdx, 1);
+      nextTracks.splice(toIdx, 0, moved);
+
+      // Successor is the track immediately after the moved item's new position (or null if moved to end)
+      const successor = nextTracks[toIdx + 1]?.set_video_id ?? null;
+
+      // Optimistic reorder
+      setData((prev) => ({ ...prev, tracks: nextTracks }));
+
+      try {
+        await api.movePlaylistItem(detail.id, moved.set_video_id, successor);
+      } catch (err) {
+        // Roll back on failure
+        setData((prev) => ({ ...prev, tracks: prevTracks }));
+        onNotify(`Couldn't reorder playlist: ${String(err)}`);
+      }
+    },
+    [detail, setData, onNotify]
+  );
 
   if (!detail) {
     return (
@@ -304,7 +455,6 @@ export function PlaylistView({
     setLoadingMore(true);
     try {
       const [more, next] = await api.getPlaylistContinuation(continuation, detail.id);
-      // Skip the append if the playlist was reloaded or changed while this page was in flight
       setData((prev) =>
         prev.continuation === continuation
           ? { ...prev, tracks: [...prev.tracks, ...more], continuation: next }
@@ -332,16 +482,27 @@ export function PlaylistView({
 
   return (
     <div className="p-6 space-y-6">
-      <header className="flex items-end gap-6">
+      <header
+        className="flex items-end gap-6 p-5 -m-1 rounded-2xl border border-white/[0.06]"
+        style={{
+          background:
+            "linear-gradient(135deg, rgba(var(--ytm-ambient-rgb, 255 0 51), 0.14) 0%, rgba(17,17,20,0.6) 60%, transparent 100%)",
+        }}
+      >
         <Artwork
           src={thumb(detail.thumbnail_url, 544)}
           icon={ListMusic}
-          className="w-44 h-44 rounded-xl shrink-0"
+          className="w-44 h-44 rounded-xl shrink-0 shadow-xl"
         />
         <div className="min-w-0 flex-1">
-          <span className="inline-block px-2 py-0.5 rounded-md bg-surface-3 text-xs font-medium text-zinc-300">
-            {detail.is_album ? "Album" : "Playlist"}
-          </span>
+          <div className="flex items-center gap-2">
+            <span className="inline-block px-2 py-0.5 rounded-md bg-surface-3 text-xs font-medium text-zinc-300">
+              {detail.is_album ? "Album" : "Playlist"}
+            </span>
+            {detail.is_editable && (
+              <span className="text-[0.7rem] text-zinc-400">Drag tracks to reorder</span>
+            )}
+          </div>
           <h1 className="mt-2 text-2xl font-semibold text-white leading-tight line-clamp-2 break-words">
             {detail.title}
           </h1>
@@ -404,6 +565,8 @@ export function PlaylistView({
             tracks={tracks}
             filter={filter}
             playlistId={detail.is_editable ? detail.id : undefined}
+            reorderable={detail.is_editable}
+            onReorder={handleReorder}
             currentVideoId={currentVideoId}
             isPlaying={isPlaying}
             onNavigate={onNavigate}

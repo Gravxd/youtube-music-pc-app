@@ -4,17 +4,20 @@ mod audio;
 mod discord_rpc;
 mod hotkeys;
 mod ipc_server;
+mod notify;
 mod player;
 mod resolver;
+mod scrobbler;
 mod smtc;
 mod tray;
 
 use crate::player::PlayerController;
+use std::sync::Arc;
+use tokio::sync::{mpsc, Notify};
+use tracing::{error, info};
 use ytmusic_core::config::AppConfig;
 use ytmusic_core::logging::init_logging;
 use ytmusic_core::secrets::load_or_create_ipc_token;
-use tokio::sync::mpsc;
-use tracing::{error, info};
 
 #[cfg(windows)]
 fn set_app_user_model_id() {
@@ -64,7 +67,9 @@ async fn main() {
     };
 
     let (shutdown_tx, mut shutdown_rx) = mpsc::unbounded_channel();
-    let (controller, mut audio_events) = PlayerController::new(config, shutdown_tx);
+    let scrobbler_reload = Arc::new(Notify::new());
+    let (controller, mut audio_events) =
+        PlayerController::new(config, shutdown_tx, scrobbler_reload.clone());
 
     // Background OS integrations
     let rt = tokio::runtime::Handle::current();
@@ -72,6 +77,8 @@ async fn main() {
     smtc::spawn_smtc(controller.clone(), rt.clone());
     hotkeys::spawn_hotkeys(controller.clone(), rt.clone());
     discord_rpc::spawn_discord_rpc(controller.clone());
+    scrobbler::spawn_scrobbler(controller.clone(), scrobbler_reload);
+    notify::spawn_notifications(controller.clone());
 
     // Audio event dispatcher
     let ctrl_audio = controller.clone();
@@ -81,16 +88,13 @@ async fn main() {
         }
     });
 
-    // Periodic progress ticker while playing (250ms keeps synced lyrics & timeline ultra-responsive)
+    // Periodic progress, sleep timer, gapless staging, and session checkpoint ticker (250ms)
     let ctrl_tick = controller.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_millis(250));
         loop {
             interval.tick().await;
-            let snap = ctrl_tick.snapshot();
-            if snap.is_playing {
-                ctrl_tick.broadcast();
-            }
+            ctrl_tick.tick().await;
         }
     });
 

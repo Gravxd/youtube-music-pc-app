@@ -95,6 +95,8 @@ struct DspState {
     volume: f32,
     muted: bool,
     loudness_gain: f32,
+    speed: f32,
+    crossfade_secs: u8,
     eq_enabled: bool,
     eq_bands: [f32; 10],
     filters: [Biquad; 10],
@@ -107,6 +109,8 @@ impl DspState {
             volume: 0.75,
             muted: false,
             loudness_gain: 1.0,
+            speed: 1.0,
+            crossfade_secs: 0,
             eq_enabled: false,
             eq_bands: [0.0; 10],
             filters: [Biquad::identity(); 10],
@@ -409,6 +413,7 @@ pub enum AudioCommand {
         user_agent: Option<String>,
         loudness_gain: f32,
         duration_hint: Option<f64>,
+        initial_seek_secs: Option<f64>,
         generation: u64,
     },
     LoadAndPlayHybrid {
@@ -419,8 +424,28 @@ pub enum AudioCommand {
         mime_type: String,
         loudness_gain: f32,
         duration_hint: Option<f64>,
+        initial_seek_secs: Option<f64>,
         generation: u64,
     },
+    PrepareNext {
+        stream_url: String,
+        mime_type: String,
+        user_agent: Option<String>,
+        loudness_gain: f32,
+        duration_hint: Option<f64>,
+        generation: u64,
+    },
+    PrepareNextHybrid {
+        head_bytes: Vec<u8>,
+        total_len: u64,
+        full_path: PathBuf,
+        ready: FullFileReady,
+        mime_type: String,
+        loudness_gain: f32,
+        duration_hint: Option<f64>,
+        generation: u64,
+    },
+    CancelNext,
     Play,
     Pause,
     Seek(f64),
@@ -429,11 +454,14 @@ pub enum AudioCommand {
     SetMuted(bool),
     SetEq(EqSettings),
     SetLoudnessGain(f32),
+    SetPlaybackSpeed(f32),
+    SetCrossfadeSecs(u8),
     SetOutputDevice(Option<String>),
 }
 
 pub enum AudioEvent {
     Started { generation: u64, duration_secs: f64 },
+    GaplessTransitioned { generation: u64, duration_secs: f64 },
     TrackEnded { generation: u64 },
     Error { generation: u64, message: String },
 }
@@ -452,6 +480,8 @@ impl AudioEngineHandle {
         initial_volume: f32,
         initial_muted: bool,
         initial_eq: EqSettings,
+        initial_speed: f32,
+        initial_crossfade_secs: u8,
         event_tx: tokio::sync::mpsc::UnboundedSender<AudioEvent>,
     ) -> Self {
         let (cmd_tx, cmd_rx) = bounded::<AudioCommand>(64);
@@ -475,6 +505,8 @@ impl AudioEngineHandle {
                     initial_volume,
                     initial_muted,
                     initial_eq,
+                    initial_speed,
+                    initial_crossfade_secs,
                     pos_c,
                     dur_c,
                     play_c,
@@ -490,6 +522,15 @@ impl AudioEngineHandle {
             playing,
             buffering,
         }
+    }
+
+    pub fn set_restored_position(&self, pos_secs: f64, dur_secs: f64) {
+        self.playing.store(false, Ordering::Relaxed);
+        self.buffering.store(false, Ordering::Relaxed);
+        self.position_ms
+            .store((pos_secs.max(0.0) * 1000.0) as u64, Ordering::Relaxed);
+        self.duration_ms
+            .store((dur_secs.max(0.0) * 1000.0) as u64, Ordering::Relaxed);
     }
 
     pub fn send(&self, cmd: AudioCommand) {
@@ -548,10 +589,113 @@ fn select_cpal_device(preferred_name: Option<&str>) -> Result<cpal::Device> {
         .ok_or_else(|| anyhow!("No audio output device available"))
 }
 
-struct SharedRing {
+struct DeckBuffer {
     samples: VecDeque<f32>,
     eof: bool,
     generation: u64,
+    loudness_gain: f32,
+    duration_ms: u64,
+    position_frames: u64,
+    frac_pos: f64,
+}
+
+impl DeckBuffer {
+    fn new(generation: u64, loudness_gain: f32, duration_ms: u64) -> Self {
+        Self {
+            samples: VecDeque::with_capacity(48000 * 4),
+            eof: false,
+            generation,
+            loudness_gain,
+            duration_ms,
+            position_frames: 0,
+            frac_pos: 0.0,
+        }
+    }
+
+    fn is_drained(&self) -> bool {
+        self.eof && self.samples.len() < 4
+    }
+
+    /// Reads one stereo frame at the requested playback speed (0.5..=2.0),
+    /// returning `(left, right, source_frames_consumed)`.
+    fn read_stereo_frame(&mut self, speed: f32) -> Option<(f32, f32, u64)> {
+        let avail_frames = self.samples.len() / 2;
+        if avail_frames == 0 {
+            return None;
+        }
+        if (speed - 1.0).abs() < 0.005 {
+            let l = self.samples.pop_front()?;
+            let r = self.samples.pop_front()?;
+            self.position_frames += 1;
+            return Some((l, r, 1));
+        }
+
+        let frac = self.frac_pos as f32;
+        let l0 = self.samples[0];
+        let r0 = self.samples[1];
+        let (l, r) = if avail_frames >= 2 {
+            let l1 = self.samples[2];
+            let r1 = self.samples[3];
+            (l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac)
+        } else {
+            (l0, r0)
+        };
+
+        self.frac_pos += speed as f64;
+        let advance = self.frac_pos.floor() as usize;
+        self.frac_pos -= advance as f64;
+        let to_drop = advance.min(avail_frames);
+        for _ in 0..(to_drop * 2) {
+            self.samples.pop_front();
+        }
+        let consumed = to_drop as u64;
+        self.position_frames += consumed;
+        Some((l, r, consumed))
+    }
+}
+
+struct SharedRing {
+    active: DeckBuffer,
+    next: Option<DeckBuffer>,
+    crossfading: bool,
+    crossfade_pos: u64,
+    crossfade_total: u64,
+}
+
+impl SharedRing {
+    fn deck_mut(&mut self, generation: u64) -> Option<&mut DeckBuffer> {
+        if self.active.generation == generation {
+            Some(&mut self.active)
+        } else if let Some(ref mut nxt) = self.next {
+            if nxt.generation == generation {
+                Some(nxt)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+
+    fn deck_len(&self, generation: u64) -> Option<usize> {
+        if self.active.generation == generation {
+            Some(self.active.samples.len())
+        } else if let Some(ref nxt) = self.next {
+            if nxt.generation == generation {
+                Some(nxt.samples.len())
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+struct DecoderSlot {
+    generation: u64,
+    cancel: Arc<AtomicBool>,
+    seek_tx: Sender<f64>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -562,26 +706,33 @@ fn audio_controller_loop(
     initial_volume: f32,
     initial_muted: bool,
     initial_eq: EqSettings,
+    initial_speed: f32,
+    initial_crossfade_secs: u8,
     position_ms: Arc<AtomicU64>,
     duration_ms: Arc<AtomicU64>,
     playing: Arc<AtomicBool>,
     buffering: Arc<AtomicBool>,
 ) {
     let ring = Arc::new(Mutex::new(SharedRing {
-        samples: VecDeque::with_capacity(48000 * 4),
-        eof: false,
-        generation: 0,
+        active: DeckBuffer::new(0, 1.0, 0),
+        next: None,
+        crossfading: false,
+        crossfade_pos: 0,
+        crossfade_total: 0,
     }));
     let dsp = Arc::new(Mutex::new(DspState::new(48000.0)));
     {
         let mut d = dsp.lock();
         d.volume = initial_volume.clamp(0.0, 1.0);
         d.muted = initial_muted;
+        d.speed = initial_speed.clamp(0.5, 2.0);
+        d.crossfade_secs = initial_crossfade_secs.min(12);
         d.update_eq(&initial_eq);
     }
 
     let playing_for_cb = playing.clone();
     let position_for_cb = position_ms.clone();
+    let duration_for_cb = duration_ms.clone();
 
     let mut active_stream: Option<(cpal::Stream, u32)> = build_output_stream(
         device_name.as_deref(),
@@ -589,12 +740,29 @@ fn audio_controller_loop(
         dsp.clone(),
         playing_for_cb.clone(),
         position_for_cb.clone(),
+        duration_for_cb.clone(),
         event_tx.clone(),
     )
     .ok();
 
-    let mut decode_cancel: Option<Arc<AtomicBool>> = None;
-    let mut seek_tx: Option<Sender<f64>> = None;
+    let mut decoders: Vec<DecoderSlot> = Vec::new();
+
+    let cancel_all_decoders = |slots: &mut Vec<DecoderSlot>| {
+        for s in slots.drain(..) {
+            s.cancel.store(true, Ordering::Relaxed);
+        }
+    };
+
+    let cancel_next_decoder = |slots: &mut Vec<DecoderSlot>, active_gen: u64| {
+        slots.retain(|s| {
+            if s.generation != active_gen {
+                s.cancel.store(true, Ordering::Relaxed);
+                false
+            } else {
+                true
+            }
+        });
+    };
 
     while let Ok(cmd) = cmd_rx.recv() {
         match cmd {
@@ -604,12 +772,10 @@ fn audio_controller_loop(
                 user_agent,
                 loudness_gain,
                 duration_hint,
+                initial_seek_secs,
                 generation,
             } => {
-                // Cancel any active decoder
-                if let Some(c) = decode_cancel.take() {
-                    c.store(true, Ordering::Relaxed);
-                }
+                cancel_all_decoders(&mut decoders);
 
                 if active_stream.is_none() {
                     active_stream = build_output_stream(
@@ -618,6 +784,7 @@ fn audio_controller_loop(
                         dsp.clone(),
                         playing_for_cb.clone(),
                         position_for_cb.clone(),
+                        duration_for_cb.clone(),
                         event_tx.clone(),
                     )
                     .ok();
@@ -625,24 +792,31 @@ fn audio_controller_loop(
 
                 let target_rate = active_stream.as_ref().map(|(_, sr)| *sr).unwrap_or(48000);
                 dsp.lock().loudness_gain = loudness_gain;
+                let dur_ms = duration_hint.map(|dh| (dh * 1000.0) as u64).unwrap_or(0);
+                let init_pos_ms = initial_seek_secs
+                    .map(|s| (s.max(0.0) * 1000.0) as u64)
+                    .unwrap_or(0);
                 {
                     let mut r = ring.lock();
-                    r.samples.clear();
-                    r.eof = false;
-                    r.generation = generation;
+                    r.active = DeckBuffer::new(generation, loudness_gain, dur_ms);
+                    r.active.position_frames = (init_pos_ms * target_rate as u64) / 1000;
+                    r.next = None;
+                    r.crossfading = false;
+                    r.crossfade_pos = 0;
+                    r.crossfade_total = 0;
                 }
-                position_ms.store(0, Ordering::Relaxed);
-                duration_ms.store(
-                    duration_hint.map(|dh| (dh * 1000.0) as u64).unwrap_or(0),
-                    Ordering::Relaxed,
-                );
+                position_ms.store(init_pos_ms, Ordering::Relaxed);
+                duration_ms.store(dur_ms, Ordering::Relaxed);
                 buffering.store(true, Ordering::Relaxed);
                 playing.store(true, Ordering::Relaxed);
 
                 let cancel = Arc::new(AtomicBool::new(false));
-                decode_cancel = Some(cancel.clone());
                 let (stx, srx) = bounded::<f64>(8);
-                seek_tx = Some(stx);
+                decoders.push(DecoderSlot {
+                    generation,
+                    cancel: cancel.clone(),
+                    seek_tx: stx,
+                });
 
                 let ring_c = ring.clone();
                 let ev_c = event_tx.clone();
@@ -670,6 +844,8 @@ fn audio_controller_loop(
                                 target_rate,
                                 generation,
                                 duration_hint,
+                                initial_seek_secs,
+                                false,
                                 cancel.clone(),
                                 srx,
                                 ring_c,
@@ -700,11 +876,10 @@ fn audio_controller_loop(
                 mime_type,
                 loudness_gain,
                 duration_hint,
+                initial_seek_secs,
                 generation,
             } => {
-                if let Some(c) = decode_cancel.take() {
-                    c.store(true, Ordering::Relaxed);
-                }
+                cancel_all_decoders(&mut decoders);
 
                 if active_stream.is_none() {
                     active_stream = build_output_stream(
@@ -713,6 +888,7 @@ fn audio_controller_loop(
                         dsp.clone(),
                         playing_for_cb.clone(),
                         position_for_cb.clone(),
+                        duration_for_cb.clone(),
                         event_tx.clone(),
                     )
                     .ok();
@@ -720,24 +896,31 @@ fn audio_controller_loop(
 
                 let target_rate = active_stream.as_ref().map(|(_, sr)| *sr).unwrap_or(48000);
                 dsp.lock().loudness_gain = loudness_gain;
+                let dur_ms = duration_hint.map(|dh| (dh * 1000.0) as u64).unwrap_or(0);
+                let init_pos_ms = initial_seek_secs
+                    .map(|s| (s.max(0.0) * 1000.0) as u64)
+                    .unwrap_or(0);
                 {
                     let mut r = ring.lock();
-                    r.samples.clear();
-                    r.eof = false;
-                    r.generation = generation;
+                    r.active = DeckBuffer::new(generation, loudness_gain, dur_ms);
+                    r.active.position_frames = (init_pos_ms * target_rate as u64) / 1000;
+                    r.next = None;
+                    r.crossfading = false;
+                    r.crossfade_pos = 0;
+                    r.crossfade_total = 0;
                 }
-                position_ms.store(0, Ordering::Relaxed);
-                duration_ms.store(
-                    duration_hint.map(|dh| (dh * 1000.0) as u64).unwrap_or(0),
-                    Ordering::Relaxed,
-                );
+                position_ms.store(init_pos_ms, Ordering::Relaxed);
+                duration_ms.store(dur_ms, Ordering::Relaxed);
                 buffering.store(true, Ordering::Relaxed);
                 playing.store(true, Ordering::Relaxed);
 
                 let cancel = Arc::new(AtomicBool::new(false));
-                decode_cancel = Some(cancel.clone());
                 let (stx, srx) = bounded::<f64>(8);
-                seek_tx = Some(stx);
+                decoders.push(DecoderSlot {
+                    generation,
+                    cancel: cancel.clone(),
+                    seek_tx: stx,
+                });
 
                 let ring_c = ring.clone();
                 let ev_c = event_tx.clone();
@@ -765,6 +948,8 @@ fn audio_controller_loop(
                             target_rate,
                             generation,
                             duration_hint,
+                            initial_seek_secs,
+                            false,
                             cancel.clone(),
                             srx,
                             ring_c,
@@ -785,6 +970,162 @@ fn audio_controller_loop(
                     })
                     .ok();
             }
+            AudioCommand::PrepareNext {
+                stream_url,
+                mime_type,
+                user_agent,
+                loudness_gain,
+                duration_hint,
+                generation,
+            } => {
+                let active_gen = ring.lock().active.generation;
+                cancel_next_decoder(&mut decoders, active_gen);
+
+                let target_rate = active_stream.as_ref().map(|(_, sr)| *sr).unwrap_or(48000);
+                let dur_ms = duration_hint.map(|dh| (dh * 1000.0) as u64).unwrap_or(0);
+                {
+                    let mut r = ring.lock();
+                    r.next = Some(DeckBuffer::new(generation, loudness_gain, dur_ms));
+                    r.crossfading = false;
+                    r.crossfade_pos = 0;
+                    r.crossfade_total = 0;
+                }
+
+                let cancel = Arc::new(AtomicBool::new(false));
+                let (stx, srx) = bounded::<f64>(8);
+                decoders.push(DecoderSlot {
+                    generation,
+                    cancel: cancel.clone(),
+                    seek_tx: stx,
+                });
+
+                let ring_c = ring.clone();
+                let ev_c = event_tx.clone();
+                let pos_c = position_ms.clone();
+                let dur_c = duration_ms.clone();
+                let buf_c = buffering.clone();
+
+                std::thread::Builder::new()
+                    .name(format!("ytmusic-next-{generation}"))
+                    .spawn(move || {
+                        let source_res: Result<Box<dyn MediaSource>> =
+                            if let Some(local_path) = stream_url.strip_prefix("file://") {
+                                std::fs::File::open(local_path)
+                                    .map(|f| Box::new(f) as Box<dyn MediaSource>)
+                                    .map_err(Into::into)
+                            } else {
+                                HttpRangeSource::open(stream_url, user_agent, cancel.clone())
+                                    .map(|s| Box::new(s) as Box<dyn MediaSource>)
+                            };
+                        if let Err(e) = source_res.and_then(|src| {
+                            decode_media_source_loop(
+                                src,
+                                None,
+                                mime_type,
+                                target_rate,
+                                generation,
+                                duration_hint,
+                                None,
+                                true,
+                                cancel.clone(),
+                                srx,
+                                ring_c,
+                                pos_c,
+                                dur_c,
+                                buf_c,
+                                ev_c,
+                            )
+                        }) {
+                            if !cancel.load(Ordering::Relaxed) {
+                                warn!("Next-deck prepare failed (gen {generation}): {e}");
+                            }
+                        }
+                    })
+                    .ok();
+            }
+            AudioCommand::PrepareNextHybrid {
+                head_bytes,
+                total_len,
+                full_path,
+                ready,
+                mime_type,
+                loudness_gain,
+                duration_hint,
+                generation,
+            } => {
+                let active_gen = ring.lock().active.generation;
+                cancel_next_decoder(&mut decoders, active_gen);
+
+                let target_rate = active_stream.as_ref().map(|(_, sr)| *sr).unwrap_or(48000);
+                let dur_ms = duration_hint.map(|dh| (dh * 1000.0) as u64).unwrap_or(0);
+                {
+                    let mut r = ring.lock();
+                    r.next = Some(DeckBuffer::new(generation, loudness_gain, dur_ms));
+                    r.crossfading = false;
+                    r.crossfade_pos = 0;
+                    r.crossfade_total = 0;
+                }
+
+                let cancel = Arc::new(AtomicBool::new(false));
+                let (stx, srx) = bounded::<f64>(8);
+                decoders.push(DecoderSlot {
+                    generation,
+                    cancel: cancel.clone(),
+                    seek_tx: stx,
+                });
+
+                let ring_c = ring.clone();
+                let ev_c = event_tx.clone();
+                let pos_c = position_ms.clone();
+                let dur_c = duration_ms.clone();
+                let buf_c = buffering.clone();
+
+                std::thread::Builder::new()
+                    .name(format!("ytmusic-next-hybrid-{generation}"))
+                    .spawn(move || {
+                        let seek_upgrade = Some((full_path.clone(), ready.clone()));
+                        let hybrid = HybridInstantSource {
+                            head: head_bytes,
+                            total_len,
+                            pos: 0,
+                            full_path,
+                            full_file: None,
+                            ready,
+                            cancel: cancel.clone(),
+                        };
+                        if let Err(e) = decode_media_source_loop(
+                            Box::new(hybrid),
+                            seek_upgrade,
+                            mime_type,
+                            target_rate,
+                            generation,
+                            duration_hint,
+                            None,
+                            true,
+                            cancel.clone(),
+                            srx,
+                            ring_c,
+                            pos_c,
+                            dur_c,
+                            buf_c,
+                            ev_c,
+                        ) {
+                            if !cancel.load(Ordering::Relaxed) {
+                                warn!("Next-deck hybrid prepare failed (gen {generation}): {e}");
+                            }
+                        }
+                    })
+                    .ok();
+            }
+            AudioCommand::CancelNext => {
+                let active_gen = ring.lock().active.generation;
+                cancel_next_decoder(&mut decoders, active_gen);
+                let mut r = ring.lock();
+                r.next = None;
+                r.crossfading = false;
+                r.crossfade_pos = 0;
+                r.crossfade_total = 0;
+            }
             AudioCommand::Play => {
                 playing.store(true, Ordering::Relaxed);
             }
@@ -792,21 +1133,31 @@ fn audio_controller_loop(
                 playing.store(false, Ordering::Relaxed);
             }
             AudioCommand::Seek(secs) => {
-                if let Some(ref tx) = seek_tx {
-                    let _ = tx.try_send(secs.max(0.0));
+                let active_gen = ring.lock().active.generation;
+                // Cancel any staged crossfade/next deck when the user manually seeks
+                cancel_next_decoder(&mut decoders, active_gen);
+                {
+                    let mut r = ring.lock();
+                    r.next = None;
+                    r.crossfading = false;
+                    r.crossfade_pos = 0;
+                    r.crossfade_total = 0;
+                }
+                if let Some(slot) = decoders.iter().find(|s| s.generation == active_gen) {
+                    let _ = slot.seek_tx.try_send(secs.max(0.0));
                 }
             }
             AudioCommand::Stop => {
-                if let Some(c) = decode_cancel.take() {
-                    c.store(true, Ordering::Relaxed);
-                }
-                seek_tx = None;
+                cancel_all_decoders(&mut decoders);
                 playing.store(false, Ordering::Relaxed);
                 buffering.store(false, Ordering::Relaxed);
                 position_ms.store(0, Ordering::Relaxed);
                 let mut r = ring.lock();
-                r.samples.clear();
-                r.eof = false;
+                r.active = DeckBuffer::new(0, 1.0, 0);
+                r.next = None;
+                r.crossfading = false;
+                r.crossfade_pos = 0;
+                r.crossfade_total = 0;
             }
             AudioCommand::SetVolume(v) => {
                 dsp.lock().volume = v.clamp(0.0, 1.0);
@@ -819,6 +1170,13 @@ fn audio_controller_loop(
             }
             AudioCommand::SetLoudnessGain(g) => {
                 dsp.lock().loudness_gain = g;
+                ring.lock().active.loudness_gain = g;
+            }
+            AudioCommand::SetPlaybackSpeed(speed) => {
+                dsp.lock().speed = speed.clamp(0.5, 2.0);
+            }
+            AudioCommand::SetCrossfadeSecs(secs) => {
+                dsp.lock().crossfade_secs = secs.min(12);
             }
             AudioCommand::SetOutputDevice(new_dev) => {
                 device_name = new_dev;
@@ -829,6 +1187,7 @@ fn audio_controller_loop(
                     dsp.clone(),
                     playing_for_cb.clone(),
                     position_for_cb.clone(),
+                    duration_for_cb.clone(),
                     event_tx.clone(),
                 ) {
                     Ok(s) => {
@@ -848,6 +1207,7 @@ fn build_output_stream(
     dsp: Arc<Mutex<DspState>>,
     playing: Arc<AtomicBool>,
     position_ms: Arc<AtomicU64>,
+    duration_ms: Arc<AtomicU64>,
     event_tx: tokio::sync::mpsc::UnboundedSender<AudioEvent>,
 ) -> Result<(cpal::Stream, u32)> {
     let device = select_cpal_device(preferred_device)?;
@@ -857,7 +1217,6 @@ fn build_output_stream(
     dsp.lock().rebuild_for_rate(sample_rate as f32);
 
     let config: cpal::StreamConfig = supported.into();
-    let mut frames_accum: u64 = 0;
     let mut ended_gen_sent: u64 = 0;
 
     let stream = device.build_output_stream(
@@ -872,28 +1231,120 @@ fn build_output_stream(
             let mut r = ring.lock();
             let mut d = dsp.lock();
             // Perceptual volume curve (quadratic feels natural across 0..100%)
-            let gain = if d.muted {
-                0.0
-            } else {
-                (d.volume * d.volume) * d.loudness_gain
-            };
+            let master_vol = if d.muted { 0.0 } else { d.volume * d.volume };
+            let speed = d.speed.clamp(0.5, 2.0);
+            let cf_secs = d.crossfade_secs.min(12) as u64;
+            let sr = sample_rate.max(1) as u64;
 
             let frames = data.len() / channels.max(1);
-            let mut consumed_frames = 0u64;
 
             for f in 0..frames {
-                if r.samples.len() >= 2 {
-                    let mut l = r.samples.pop_front().unwrap_or(0.0);
-                    let mut ri = r.samples.pop_front().unwrap_or(0.0);
+                // Check whether to begin equal-power PCM crossfade into staged next deck
+                if !r.crossfading && cf_secs > 0 {
+                    let next_ready = r
+                        .next
+                        .as_ref()
+                        .is_some_and(|n| n.samples.len() >= 2048 || (n.eof && n.samples.len() >= 4));
+                    if next_ready {
+                        let active_pos_ms = (r.active.position_frames * 1000) / sr;
+                        let cf_ms = cf_secs * 1000;
+                        let near_end_by_dur = r.active.duration_ms > cf_ms + 1000
+                            && active_pos_ms + cf_ms >= r.active.duration_ms;
+                        let near_end_by_eof = r.active.eof
+                            && ((r.active.samples.len() / 2) as u64) <= cf_secs * sr;
+                        if near_end_by_dur || near_end_by_eof {
+                            let avail_frames = if r.active.eof {
+                                ((r.active.samples.len() / 2) as u64).max(1)
+                            } else {
+                                cf_secs * sr
+                            };
+                            r.crossfading = true;
+                            r.crossfade_pos = 0;
+                            r.crossfade_total = (cf_secs * sr).min(avail_frames.max(sr / 4));
+                        }
+                    }
+                }
+
+                // True gapless swap when active finishes and next is staged
+                if !r.crossfading && r.active.is_drained() {
+                    if let Some(promoted) = r.next.take() {
+                        let new_gen = promoted.generation;
+                        let new_dur_ms = promoted.duration_ms;
+                        r.active = promoted;
+                        position_ms.store(0, Ordering::Relaxed);
+                        if new_dur_ms > 0 {
+                            duration_ms.store(new_dur_ms, Ordering::Relaxed);
+                        }
+                        let _ = event_tx.send(AudioEvent::GaplessTransitioned {
+                            generation: new_gen,
+                            duration_secs: new_dur_ms as f64 / 1000.0,
+                        });
+                    }
+                }
+
+                let stereo_sample = if r.crossfading {
+                    let total = r.crossfade_total.max(1);
+                    let t = (r.crossfade_pos as f32 / total as f32).clamp(0.0, 1.0);
+                    let angle = t * std::f32::consts::FRAC_PI_2;
+                    let fade_out = angle.cos();
+                    let fade_in = angle.sin();
+
+                    let gain_a = r.active.loudness_gain;
+                    let a_frame = r.active.read_stereo_frame(speed);
+
+                    let b_frame = r.next.as_mut().and_then(|n| {
+                        let gb = n.loudness_gain;
+                        n.read_stereo_frame(speed).map(|(l, ri, _)| (l * gb, ri * gb))
+                    });
+
+                    r.crossfade_pos += 1;
+
+                    let done = r.crossfade_pos >= total || a_frame.is_none();
+                    if done {
+                        r.crossfading = false;
+                        r.crossfade_pos = 0;
+                        r.crossfade_total = 0;
+                        if let Some(promoted) = r.next.take() {
+                            let new_gen = promoted.generation;
+                            let new_dur_ms = promoted.duration_ms;
+                            let new_pos_ms = (promoted.position_frames * 1000) / sr;
+                            r.active = promoted;
+                            position_ms.store(new_pos_ms, Ordering::Relaxed);
+                            if new_dur_ms > 0 {
+                                duration_ms.store(new_dur_ms, Ordering::Relaxed);
+                            }
+                            let _ = event_tx.send(AudioEvent::GaplessTransitioned {
+                                generation: new_gen,
+                                duration_secs: new_dur_ms as f64 / 1000.0,
+                            });
+                        }
+                    }
+
+                    match (a_frame, b_frame) {
+                        (Some((la, ra, _)), Some((lb, rb))) => {
+                            Some((la * gain_a * fade_out + lb * fade_in, ra * gain_a * fade_out + rb * fade_in))
+                        }
+                        (Some((la, ra, _)), None) => Some((la * gain_a * fade_out, ra * gain_a * fade_out)),
+                        (None, Some((lb, rb))) => Some((lb, rb)),
+                        (None, None) => None,
+                    }
+                } else {
+                    let gain_a = r.active.loudness_gain;
+                    r.active
+                        .read_stereo_frame(speed)
+                        .map(|(l, ri, _)| (l * gain_a, ri * gain_a))
+                };
+
+                let base = f * channels;
+                if let Some((mut l, mut ri)) = stereo_sample {
                     if d.eq_enabled {
                         for filt in &mut d.filters {
                             (l, ri) = filt.process_stereo(l, ri);
                         }
                     }
-                    l = (l * gain).clamp(-1.0, 1.0);
-                    ri = (ri * gain).clamp(-1.0, 1.0);
+                    l = (l * master_vol).clamp(-1.0, 1.0);
+                    ri = (ri * master_vol).clamp(-1.0, 1.0);
 
-                    let base = f * channels;
                     if channels == 1 {
                         data[base] = (l + ri) * 0.5;
                     } else {
@@ -903,28 +1354,27 @@ fn build_output_stream(
                             data[base + ch] = 0.0;
                         }
                     }
-                    consumed_frames += 1;
                 } else {
-                    let base = f * channels;
                     for ch in 0..channels {
                         data[base + ch] = 0.0;
                     }
                 }
             }
 
-            if consumed_frames > 0 {
-                frames_accum += consumed_frames;
-                let ms = (frames_accum * 1000) / sample_rate as u64;
-                if ms > 0 {
-                    frames_accum -= (ms * sample_rate as u64) / 1000;
-                    position_ms.fetch_add(ms, Ordering::Relaxed);
-                }
+            if r.active.generation != 0 {
+                let pos = (r.active.position_frames * 1000) / sr;
+                position_ms.store(pos, Ordering::Relaxed);
             }
 
-            if r.eof && r.samples.len() < 2 && r.generation != 0 && ended_gen_sent != r.generation {
-                ended_gen_sent = r.generation;
+            if !r.crossfading
+                && r.next.is_none()
+                && r.active.is_drained()
+                && r.active.generation != 0
+                && ended_gen_sent != r.active.generation
+            {
+                ended_gen_sent = r.active.generation;
                 let _ = event_tx.send(AudioEvent::TrackEnded {
-                    generation: r.generation,
+                    generation: r.active.generation,
                 });
             }
         },
@@ -943,6 +1393,8 @@ fn decode_media_source_loop(
     target_rate: u32,
     generation: u64,
     duration_hint: Option<f64>,
+    initial_seek_secs: Option<f64>,
+    is_next_deck: bool,
     cancel: Arc<AtomicBool>,
     seek_rx: Receiver<f64>,
     ring: Arc<Mutex<SharedRing>>,
@@ -988,23 +1440,33 @@ fn decode_media_source_loop(
         .or(duration_hint)
         .unwrap_or(0.0);
 
-    if computed_dur > 0.0 {
-        duration_ms.store((computed_dur * 1000.0) as u64, Ordering::Relaxed);
+    let computed_dur_ms = (computed_dur.max(0.0) * 1000.0) as u64;
+    if computed_dur_ms > 0 {
+        let mut r = ring.lock();
+        if let Some(deck) = r.deck_mut(generation) {
+            deck.duration_ms = computed_dur_ms;
+        }
+        if r.active.generation == generation {
+            duration_ms.store(computed_dur_ms, Ordering::Relaxed);
+        }
     }
 
     let mut decoder =
         symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default())?;
 
-    let mut started_notified = false;
-    let max_ring_samples = (target_rate as usize) * 2 * 4; // ~4 seconds stereo buffer
+    let mut pending_initial_seek = initial_seek_secs.filter(|s| *s > 0.25);
+    let mut started_notified = is_next_deck;
+    // Allow generous headroom (~14s) so up to 12s crossfades never starve
+    let max_ring_samples = (target_rate as usize) * 2 * 14;
 
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Ok(());
         }
 
-        // Check for seek requests
-        if let Ok(target_secs) = seek_rx.try_recv() {
+        // Handle either initial resume seek or live seek request
+        let seek_target = pending_initial_seek.take().or_else(|| seek_rx.try_recv().ok());
+        if let Some(target_secs) = seek_target {
             // If currently on non-seekable HybridInstantSource, upgrade once to the seekable full file on disk
             if let Some((full_path, ready)) = seek_upgrade.take() {
                 let (lock, cvar) = &*ready;
@@ -1056,15 +1518,27 @@ fn decode_media_source_loop(
             {
                 decoder.reset();
                 let mut r = ring.lock();
-                r.samples.clear();
-                r.eof = false;
-                position_ms.store((target_secs * 1000.0) as u64, Ordering::Relaxed);
+                if let Some(deck) = r.deck_mut(generation) {
+                    deck.samples.clear();
+                    deck.eof = false;
+                    deck.position_frames = (target_secs.max(0.0) * target_rate as f64) as u64;
+                    deck.frac_pos = 0.0;
+                }
+                if r.active.generation == generation {
+                    position_ms.store((target_secs * 1000.0) as u64, Ordering::Relaxed);
+                }
             }
         }
 
-        // Throttle decode when ring buffer has plenty of headroom
-        while ring.lock().samples.len() > max_ring_samples {
+        // Throttle decode when deck buffer has plenty of headroom
+        loop {
             if cancel.load(Ordering::Relaxed) || !seek_rx.is_empty() {
+                break;
+            }
+            let Some(len) = ring.lock().deck_len(generation) else {
+                return Ok(());
+            };
+            if len <= max_ring_samples {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(15));
@@ -1075,7 +1549,9 @@ fn decode_media_source_loop(
             Err(SymphoniaError::IoError(ref e))
                 if e.kind() == std::io::ErrorKind::UnexpectedEof =>
             {
-                ring.lock().eof = true;
+                if let Some(deck) = ring.lock().deck_mut(generation) {
+                    deck.eof = true;
+                }
                 return Ok(());
             }
             Err(SymphoniaError::ResetRequired) => {
@@ -1129,10 +1605,10 @@ fn decode_media_source_loop(
 
         {
             let mut r = ring.lock();
-            if r.generation != generation {
+            let Some(deck) = r.deck_mut(generation) else {
                 return Ok(());
-            }
-            r.samples.extend(output_stereo);
+            };
+            deck.samples.extend(output_stereo);
         }
 
         if !started_notified {
@@ -1142,7 +1618,11 @@ fn decode_media_source_loop(
                 let ts = tb.calc_time(packet.ts());
                 let ms = ts.seconds * 1000 + (ts.frac * 1000.0) as u64;
                 if ms > 0 {
-                    position_ms.store(ms, Ordering::Relaxed);
+                    let mut r = ring.lock();
+                    if r.active.generation == generation {
+                        r.active.position_frames = (ms * target_rate as u64) / 1000;
+                        position_ms.store(ms, Ordering::Relaxed);
+                    }
                 }
             }
             let _ = event_tx.send(AudioEvent::Started {

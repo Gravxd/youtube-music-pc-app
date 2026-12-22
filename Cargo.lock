@@ -6506,7 +6506,7 @@ dependencies = [
 
 [[package]]
 name = "ytmusic-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -6526,7 +6526,7 @@ dependencies = [
 
 [[package]]
 name = "ytmusic-daemon"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -6554,7 +6554,7 @@ dependencies = [
 
 [[package]]
 name = "ytmusic-ui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",

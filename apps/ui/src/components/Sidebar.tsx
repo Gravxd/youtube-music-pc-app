@@ -1,10 +1,11 @@
-import React from "react";
+import React, { useState } from "react";
 import {
   Home,
   Compass,
   Library,
   Heart,
   Clock,
+  BarChart3,
   ListMusic,
   Plus,
   LayoutGrid,
@@ -14,8 +15,9 @@ import {
   ArrowDownCircle,
   Loader2,
 } from "lucide-react";
-import type { AccountInfo, PlaylistSummary, Route, UpdateState } from "../types";
-import { Artwork } from "./HomeView";
+import type { AccountInfo, PlaylistSummary, Route, Track, UpdateState } from "../types";
+import { Artwork, thumb } from "./HomeView";
+import { endTrackDrag, getActiveDraggedTrack, readDroppedTrack } from "../utils/dragTrack";
 
 interface SidebarProps {
   route: Route;
@@ -25,6 +27,8 @@ interface SidebarProps {
   updateState: UpdateState;
   collapsed: boolean;
   onNavigate: (r: Route) => void;
+  onOpenInNewTab: (r: Route, title?: string) => void;
+  onDropTrackToPlaylist: (playlistId: string, playlistTitle: string, track: Track) => void;
   onCreatePlaylist: () => void;
   onInstallUpdate: () => void;
   onStarGitHub: () => void;
@@ -38,18 +42,28 @@ export function Sidebar({
   updateState,
   collapsed,
   onNavigate,
+  onOpenInNewTab,
+  onDropTrackToPlaylist,
   onCreatePlaylist,
   onInstallUpdate,
   onStarGitHub,
 }: SidebarProps) {
+  const [dragOverPlaylistId, setDragOverPlaylistId] = useState<string | null>(null);
+
   const navBtn = (
     active: boolean,
     label: string,
     icon: React.ReactNode,
-    onClick: () => void
+    targetRoute: Route
   ) => (
     <button
-      onClick={onClick}
+      onClick={() => onNavigate(targetRoute)}
+      onMouseDown={(e) => {
+        if (e.button === 1) {
+          e.preventDefault();
+          onOpenInNewTab(targetRoute, label);
+        }
+      }}
       title={collapsed ? label : undefined}
       className={`w-full flex items-center ${
         collapsed ? "justify-center px-0" : "gap-3 px-3"
@@ -72,41 +86,32 @@ export function Sidebar({
     >
       {/* Primary navigation — YouTube Music style */}
       <nav className="p-2.5 space-y-0.5 shrink-0">
-        {navBtn(
-          route.name === "home",
-          "Home",
-          <Home className="w-4 h-4" />,
-          () => onNavigate({ name: "home" })
-        )}
-        {navBtn(
-          route.name === "explore",
-          "Explore",
-          <Compass className="w-4 h-4" />,
-          () => onNavigate({ name: "explore" })
-        )}
-        {navBtn(
-          route.name === "search",
-          "Search",
-          <Search className="w-4 h-4" />,
-          () => onNavigate({ name: "search" })
-        )}
+        {navBtn(route.name === "home", "Home", <Home className="w-4 h-4" />, { name: "home" })}
+        {navBtn(route.name === "explore", "Explore", <Compass className="w-4 h-4" />, { name: "explore" })}
+        {navBtn(route.name === "search", "Search", <Search className="w-4 h-4" />, { name: "search" })}
         {navBtn(
           route.name === "library" && (!route.tab || route.tab === "playlists"),
           "Library",
           <Library className="w-4 h-4" />,
-          () => onNavigate({ name: "library", tab: "playlists" })
+          { name: "library", tab: "playlists" }
         )}
         {navBtn(
           route.name === "playlist" && route.browseId === "VLLM",
           "Liked Music",
           <Heart className="w-4 h-4" />,
-          () => onNavigate({ name: "playlist", browseId: "VLLM" })
+          { name: "playlist", browseId: "VLLM" }
         )}
         {navBtn(
           route.name === "library" && route.tab === "history",
           "History",
           <Clock className="w-4 h-4" />,
-          () => onNavigate({ name: "library", tab: "history" })
+          { name: "library", tab: "history" }
+        )}
+        {navBtn(
+          route.name === "stats",
+          "Recap & Stats",
+          <BarChart3 className="w-4 h-4" />,
+          { name: "stats" }
         )}
       </nav>
 
@@ -116,13 +121,13 @@ export function Sidebar({
           route.name === "plugins",
           "Stream Deck & Plugins",
           <LayoutGrid className="w-4 h-4" />,
-          () => onNavigate({ name: "plugins" })
+          { name: "plugins" }
         )}
         {navBtn(
           route.name === "settings",
           "Settings",
           <Settings className="w-4 h-4" />,
-          () => onNavigate({ name: "settings" })
+          { name: "settings" }
         )}
       </div>
 
@@ -158,14 +163,15 @@ export function Sidebar({
           )
         ) : playlists.length === 0 ? (
           !collapsed && (
-            <p className="px-2.5 py-2 text-xs text-zinc-400">
-              No playlists yet.
-            </p>
+            <p className="px-2.5 py-2 text-xs text-zinc-400">No playlists yet.</p>
           )
         ) : (
           playlists.map((pl) => {
             const active =
               route.name === "playlist" && route.browseId === pl.browse_id;
+            const canDrop = pl.id !== "LM" && pl.browse_id !== "VLLM";
+            const isDropTarget = dragOverPlaylistId === pl.browse_id;
+
             return (
               <button
                 key={pl.browse_id}
@@ -173,12 +179,43 @@ export function Sidebar({
                 onClick={() =>
                   onNavigate({ name: "playlist", browseId: pl.browse_id })
                 }
+                onMouseDown={(e) => {
+                  if (e.button === 1) {
+                    e.preventDefault();
+                    onOpenInNewTab({ name: "playlist", browseId: pl.browse_id }, pl.title);
+                  }
+                }}
+                onDragOver={(e) => {
+                  if (!canDrop || !getActiveDraggedTrack()) return;
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = "copy";
+                  if (dragOverPlaylistId !== pl.browse_id) {
+                    setDragOverPlaylistId(pl.browse_id);
+                  }
+                }}
+                onDragLeave={() => {
+                  if (dragOverPlaylistId === pl.browse_id) {
+                    setDragOverPlaylistId(null);
+                  }
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setDragOverPlaylistId(null);
+                  if (!canDrop) return;
+                  const payload = readDroppedTrack(e);
+                  endTrackDrag();
+                  if (payload?.track) {
+                    onDropTrackToPlaylist(pl.id, pl.title, payload.track);
+                  }
+                }}
                 className={`w-full flex items-center ${
                   collapsed ? "justify-center px-0 py-1.5" : "gap-2.5 px-2 py-1.5"
-                } rounded-lg text-left transition-colors ${
-                  active
-                    ? "bg-white/[0.11] text-white"
-                    : "text-zinc-400 hover:text-white hover:bg-white/[0.05]"
+                } rounded-lg text-left transition-all ${
+                  isDropTarget
+                    ? "bg-accent/20 text-white ring-1 ring-accent"
+                    : active
+                      ? "bg-white/[0.11] text-white"
+                      : "text-zinc-400 hover:text-white hover:bg-white/[0.05]"
                 }`}
               >
                 {pl.id === "LM" ? (
@@ -187,17 +224,19 @@ export function Sidebar({
                   </span>
                 ) : (
                   <Artwork
-                    src={pl.thumbnail_url}
+                    src={thumb(pl.thumbnail_url, 96)}
                     icon={ListMusic}
                     className="w-8 h-8 rounded shrink-0"
                   />
                 )}
                 {!collapsed && (
                   <div className="min-w-0 flex-1">
-                    <div className="text-[0.8rem] font-medium leading-snug truncate">{pl.title}</div>
+                    <div className="text-[0.8rem] font-medium leading-snug truncate">
+                      {pl.title}
+                    </div>
                     {pl.track_count && (
                       <div className="text-[0.72rem] leading-snug text-zinc-400 truncate">
-                        {pl.track_count}
+                        {isDropTarget ? "Drop to add track" : pl.track_count}
                       </div>
                     )}
                   </div>

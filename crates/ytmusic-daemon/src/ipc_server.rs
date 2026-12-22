@@ -98,6 +98,25 @@ async fn get_events(
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping")))
 }
 
+async fn get_progress_events(
+    State(st): State<ServerState>,
+    headers: HeaderMap,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, StatusCode> {
+    verify_ipc_request(&headers, &st.token)?;
+
+    let rx = st.controller.subscribe_progress();
+    let live_stream = BroadcastStream::new(rx).filter_map(|msg| match msg {
+        Ok(prog) => {
+            let data = serde_json::to_string(&prog).unwrap_or_default();
+            Some(Ok::<Event, Infallible>(Event::default().data(data)))
+        }
+        Err(_) => None,
+    });
+
+    Ok(Sse::new(live_stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(20)).text("ping")))
+}
+
 async fn get_current_artwork(State(st): State<ServerState>, headers: HeaderMap) -> Response {
     if let Err(code) = verify_ipc_request(&headers, &st.token) {
         return code.into_response();
@@ -129,6 +148,7 @@ pub async fn run_ipc_server(
         .route("/status", get(get_status))
         .route("/command", post(post_command))
         .route("/events", get(get_events))
+        .route("/progress", get(get_progress_events))
         .route("/artwork/current", get(get_current_artwork))
         .with_state(state);
 

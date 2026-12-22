@@ -150,7 +150,16 @@ export interface HotkeyConfig {
   toggle_mute: string;
 }
 
+export interface WindowBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  maximized: boolean;
+}
+
 export interface AppConfig {
+  setup_completed: boolean;
   output_device: string | null;
   volume: number;
   muted: boolean;
@@ -158,12 +167,18 @@ export interface AppConfig {
   loudness_normalization: boolean;
   target_loudness_lufs: number;
   gapless_playback: boolean;
+  crossfade_secs: number;
+  playback_speed: number;
   autoplay_radio: boolean;
+  resume_last_session: boolean;
   eq: EqSettings;
   smtc_enabled: boolean;
   discord_rpc_enabled: boolean;
   discord_rpc_show_paused: boolean;
   discord_rpc_app_id?: string | null;
+  now_playing_notifications: boolean;
+  scrobble_lastfm_enabled: boolean;
+  scrobble_listenbrainz_enabled: boolean;
   hotkeys: HotkeyConfig;
   close_to_tray: boolean;
   launch_on_startup: boolean;
@@ -179,6 +194,7 @@ export interface AppConfig {
   cache_limit_mb: number;
   report_playback_history: boolean;
   auto_check_updates: boolean;
+  window_bounds?: WindowBounds | null;
 }
 
 export interface AudioDeviceInfo {
@@ -208,6 +224,10 @@ export interface PlayerSnapshot {
   output_device: string | null;
   last_error: string | null;
   queue_notice: string | null;
+  playback_speed: number;
+  sleep_timer_ends_at: number | null;
+  sleep_timer_end_of_track: boolean;
+  crossfade_secs: number;
   revision: number;
 }
 
@@ -215,8 +235,54 @@ export interface VaultStatus {
   dpapi_encrypted: boolean;
   vault_exists: boolean;
   vault_path: string;
+  scrobbler_vault_path: string;
   ipc_endpoint: string;
   origin_header_blocked: boolean;
+}
+
+export interface HistoryEntry {
+  track: Track;
+  played_at: number;
+}
+
+export interface TopTrackStat {
+  track: Track;
+  play_count: number;
+  total_secs: number;
+}
+
+export interface TopArtistStat {
+  name: string;
+  browse_id: string | null;
+  thumbnail_url: string | null;
+  play_count: number;
+  total_secs: number;
+}
+
+export interface DailyPlayStat {
+  date: string;
+  play_count: number;
+  duration_secs: number;
+}
+
+export interface ListeningStats {
+  total_plays: number;
+  total_duration_secs: number;
+  unique_tracks: number;
+  unique_artists: number;
+  top_tracks: TopTrackStat[];
+  top_artists: TopArtistStat[];
+  daily_plays: DailyPlayStat[];
+  peak_hour: number | null;
+}
+
+export interface ScrobblerStatus {
+  lastfm_connected: boolean;
+  lastfm_username: string | null;
+  lastfm_has_keys: boolean;
+  listenbrainz_connected: boolean;
+  listenbrainz_username: string | null;
+  dpapi_encrypted: boolean;
 }
 
 export interface YtdlpStatus {
@@ -278,8 +344,11 @@ export type DaemonCommand =
   | { type: "set_autoplay"; enabled: boolean }
   | { type: "toggle_like" }
   | { type: "set_like_status"; video_id: string; status: LikeStatus }
+  | { type: "set_playback_speed"; speed: number }
+  | { type: "set_sleep_timer"; minutes: number | null; end_of_track?: boolean }
   | { type: "reload_config" }
   | { type: "reload_auth" }
+  | { type: "reload_scrobblers" }
   | { type: "shutdown" };
 
 export type Route =
@@ -289,6 +358,7 @@ export type Route =
   | { name: "library"; tab?: "playlists" | "liked" | "albums" | "artists" | "history" }
   | { name: "playlist"; browseId: string }
   | { name: "artist"; browseId: string }
+  | { name: "stats" }
   | { name: "plugins" }
   | { name: "settings"; tab?: "general" | "audio" | "integrations" | "account" };
 

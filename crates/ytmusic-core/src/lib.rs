@@ -6,6 +6,7 @@ pub mod ipc;
 pub mod logging;
 pub mod lyrics;
 pub mod models;
+pub mod scrobbler;
 pub mod secrets;
 
 use directories::ProjectDirs;

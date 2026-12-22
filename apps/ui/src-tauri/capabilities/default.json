@@ -1,12 +1,13 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default capability for YTM Desktop main window",
-  "windows": ["main"],
+  "description": "Default capability for YTM Desktop main and mini-player windows",
+  "windows": ["main", "mini"],
   "permissions": [
     "core:default",
     "core:window:allow-close",
     "core:window:allow-minimize",
+    "core:window:allow-unminimize",
     "core:window:allow-maximize",
     "core:window:allow-toggle-maximize",
     "core:window:allow-start-dragging",
@@ -14,6 +15,7 @@
     "core:window:allow-show",
     "core:window:allow-hide",
     "core:window:allow-set-focus",
+    "core:window:allow-set-always-on-top",
     "dialog:default",
     "opener:default"
   ]
