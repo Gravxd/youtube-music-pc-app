@@ -1,5 +1,6 @@
 use crate::audio::{compute_loudness_gain, AudioCommand, AudioEngineHandle, AudioEvent};
 use crate::resolver::{ResolvedAudio, StreamResolver};
+use chrono::Utc;
 use parking_lot::RwLock;
 use rand::seq::SliceRandom;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -12,8 +13,8 @@ use ytmusic_core::db::AppDb;
 use ytmusic_core::innertube::InnerTubeClient;
 use ytmusic_core::ipc::DaemonCommand;
 use ytmusic_core::models::{
-    is_valid_video_id, LikeStatus, PersistedPlaybackState, PlayerSnapshot, PositionTick,
-    RepeatMode, Track,
+    is_valid_video_id, LikeStatus, PlaybackProgress, PlayerSnapshot, PositionTick, RepeatMode,
+    SavedSessionState, Track,
 };
 
 const MAX_ARTWORK_BYTES: usize = 5 * 1024 * 1024;
@@ -50,6 +51,17 @@ fn is_allowed_artwork_url(raw: &str) -> bool {
         || lower == "ggpht.com"
 }
 
+#[derive(Clone)]
+struct PreparedNext {
+    generation: u64,
+    index: usize,
+    video_id: String,
+    codec_label: Option<String>,
+    bitrate_kbps: Option<u32>,
+    resolver_label: Option<String>,
+    loudness_db: Option<f32>,
+}
+
 struct QueueState {
     queue: Vec<Track>,
     original_queue: Vec<Track>,
@@ -59,6 +71,11 @@ struct QueueState {
     autoplay: bool,
     volume: f32,
     muted: bool,
+    playback_speed: f32,
+    sleep_timer_ends_at: Option<i64>,
+    sleep_timer_end_of_track: bool,
+    prepared_next: Option<PreparedNext>,
+    staging_for_gen: Option<u64>,
     codec_label: Option<String>,
     bitrate_kbps: Option<u32>,
     resolver_label: Option<String>,
@@ -79,33 +96,44 @@ pub struct PlayerController {
     innertube: RwLock<InnerTubeClient>,
     audio: AudioEngineHandle,
     generation: AtomicU64,
+    next_gen_seq: AtomicU64,
+    last_session_save: AtomicU64,
+    last_progress_emit: AtomicU64,
     has_loaded_source: AtomicBool,
     want_playing: AtomicBool,
     radio_in_flight: AtomicBool,
     updates_tx: broadcast::Sender<PlayerSnapshot>,
     position_tx: broadcast::Sender<PositionTick>,
+    progress_tx: broadcast::Sender<PlaybackProgress>,
     config_save_notify: Arc<Notify>,
     playback_save_notify: Arc<Notify>,
     shutdown_tx: mpsc::UnboundedSender<()>,
+    scrobbler_reload: Arc<Notify>,
 }
 
 impl PlayerController {
     pub fn new(
         config: AppConfig,
         shutdown_tx: mpsc::UnboundedSender<()>,
+        scrobbler_reload: Arc<Notify>,
     ) -> (Arc<Self>, mpsc::UnboundedReceiver<AudioEvent>) {
         let innertube = InnerTubeClient::from_vault().expect("failed to init InnerTubeClient");
         let (audio_ev_tx, audio_ev_rx) = mpsc::unbounded_channel();
+        let initial_speed = config.playback_speed.clamp(0.5, 2.0);
+        let initial_crossfade = config.crossfade_secs.min(12);
         let audio = AudioEngineHandle::spawn(
             config.output_device.clone(),
             config.volume,
             config.muted,
             config.eq.clone(),
+            initial_speed,
+            initial_crossfade,
             audio_ev_tx,
         );
 
         let (updates_tx, _) = broadcast::channel(64);
         let (position_tx, _) = broadcast::channel(32);
+        let (progress_tx, _) = broadcast::channel(16);
         let config_save_notify = Arc::new(Notify::new());
         let playback_save_notify = Arc::new(Notify::new());
 
@@ -118,39 +146,47 @@ impl PlayerController {
         let mut restored_autoplay = config.autoplay_radio;
         let mut pending_resume = None;
 
-        if let Some(saved) = AppDb::open().ok().and_then(|db| db.load_playback_state()) {
-            if !saved.queue.is_empty() {
-                let valid_idx = saved.index.filter(|&i| i < saved.queue.len()).or(Some(0));
-                if let Some(idx) = valid_idx {
-                    let track = &saved.queue[idx];
-                    let track_dur = track.duration_secs.map(|d| d as f64).unwrap_or(0.0);
-                    let dur = if saved.duration_secs.is_finite() && saved.duration_secs > 0.5 {
-                        saved.duration_secs
-                    } else {
-                        track_dur
-                    };
-                    let mut pos = if saved.position_secs.is_finite() && saved.position_secs > 0.0 {
-                        saved.position_secs
-                    } else {
-                        0.0
-                    };
-                    if dur > 0.5 && pos >= dur - 1.5 {
-                        pos = 0.0;
+        if config.resume_last_session {
+            if let Some(saved) = AppDb::open().ok().and_then(|db| db.load_session_state()) {
+                if !saved.queue.is_empty() {
+                    let valid_idx = saved.index.filter(|&i| i < saved.queue.len()).or(Some(0));
+                    if let Some(idx) = valid_idx {
+                        let track = &saved.queue[idx];
+                        let track_dur = track.duration_secs.map(|d| d as f64).unwrap_or(0.0);
+                        let dur = if saved.duration_secs.is_finite() && saved.duration_secs > 0.5 {
+                            saved.duration_secs
+                        } else {
+                            track_dur
+                        };
+                        let mut pos =
+                            if saved.position_secs.is_finite() && saved.position_secs > 0.0 {
+                                saved.position_secs
+                            } else {
+                                0.0
+                            };
+                        if dur > 0.5 && pos >= dur - 1.5 {
+                            pos = 0.0;
+                        }
+                        audio.seed_restored_position(pos, dur);
+                        if pos > 1.0 {
+                            pending_resume = Some((track.video_id.clone(), pos));
+                        }
+                        restored_queue = saved.queue;
+                        restored_original = if saved.original_queue.is_empty() {
+                            restored_queue.clone()
+                        } else {
+                            saved.original_queue
+                        };
+                        restored_index = Some(idx);
+                        restored_shuffle = saved.shuffle;
+                        restored_repeat = saved.repeat;
+                        restored_autoplay = saved.autoplay;
+                        info!(
+                            "Restored last session paused ({} tracks, index {:?})",
+                            restored_queue.len(),
+                            restored_index
+                        );
                     }
-                    audio.seed_restored_position(pos, dur);
-                    if pos > 1.0 {
-                        pending_resume = Some((track.video_id.clone(), pos));
-                    }
-                    restored_queue = saved.queue;
-                    restored_original = if saved.original_queue.is_empty() {
-                        restored_queue.clone()
-                    } else {
-                        saved.original_queue
-                    };
-                    restored_index = Some(idx);
-                    restored_shuffle = saved.shuffle;
-                    restored_repeat = saved.repeat;
-                    restored_autoplay = saved.autoplay;
                 }
             }
         }
@@ -164,6 +200,11 @@ impl PlayerController {
             autoplay: restored_autoplay,
             volume: config.volume,
             muted: config.muted,
+            playback_speed: initial_speed,
+            sleep_timer_ends_at: None,
+            sleep_timer_end_of_track: false,
+            prepared_next: None,
+            staging_for_gen: None,
             codec_label: None,
             bitrate_kbps: None,
             resolver_label: None,
@@ -184,31 +225,37 @@ impl PlayerController {
             innertube: RwLock::new(innertube),
             audio,
             generation: AtomicU64::new(0),
+            next_gen_seq: AtomicU64::new(1_000_000),
+            last_session_save: AtomicU64::new(0),
+            last_progress_emit: AtomicU64::new(0),
             has_loaded_source: AtomicBool::new(false),
             want_playing: AtomicBool::new(false),
             radio_in_flight: AtomicBool::new(false),
             updates_tx,
             position_tx,
+            progress_tx,
             config_save_notify,
             playback_save_notify,
             shutdown_tx,
+            scrobbler_reload,
         });
 
-        // Debounced background config saver (coalesces volume drags and autoplay toggles off async threads)
+        // Debounced background config saver (coalesces volume drags, speed & autoplay toggles off async threads)
         let me_save = controller.clone();
         tokio::spawn(async move {
             loop {
                 me_save.config_save_notify.notified().await;
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                let (vol, muted, autoplay) = {
+                let (vol, muted, autoplay, speed) = {
                     let st = me_save.state.read();
-                    (st.volume, st.muted, st.autoplay)
+                    (st.volume, st.muted, st.autoplay, st.playback_speed)
                 };
                 let cfg_snapshot = {
                     let mut cfg = me_save.config.write();
                     cfg.volume = vol;
                     cfg.muted = muted;
                     cfg.autoplay_radio = autoplay;
+                    cfg.playback_speed = speed;
                     cfg.clone()
                 };
                 let _ = tokio::task::spawn_blocking(move || cfg_snapshot.save()).await;
@@ -221,31 +268,33 @@ impl PlayerController {
             loop {
                 me_pb.playback_save_notify.notified().await;
                 tokio::time::sleep(std::time::Duration::from_millis(600)).await;
-                let snapshot = me_pb.build_persisted_playback_state();
+                if !me_pb.config.read().resume_last_session {
+                    continue;
+                }
+                let snapshot = me_pb.build_saved_session_state();
                 let _ = tokio::task::spawn_blocking(move || {
                     if let Ok(db) = AppDb::open() {
                         match snapshot {
                             Some(s) => {
-                                let _ = db.save_playback_state(&s);
+                                let _ = db.save_session_state(&s);
                             }
                             None => {
-                                let _ = db.clear_playback_state();
+                                let _ = db.clear_session_state();
                             }
                         }
                     }
                 })
                 .await;
+                me_pb
+                    .last_session_save
+                    .store(Utc::now().timestamp() as u64, Ordering::Relaxed);
             }
         });
 
         (controller, audio_ev_rx)
     }
 
-    pub fn is_playing(&self) -> bool {
-        self.audio.is_playing()
-    }
-
-    fn build_persisted_playback_state(&self) -> Option<PersistedPlaybackState> {
+    fn build_saved_session_state(&self) -> Option<SavedSessionState> {
         let st = self.state.read();
         if st.queue.is_empty() {
             return None;
@@ -264,7 +313,7 @@ impl PlayerController {
         } else {
             raw_pos
         };
-        Some(PersistedPlaybackState {
+        Some(SavedSessionState {
             queue: st.queue.clone(),
             original_queue: st.original_queue.clone(),
             index: st.index,
@@ -277,7 +326,9 @@ impl PlayerController {
     }
 
     pub fn schedule_playback_persist(&self) {
-        self.playback_save_notify.notify_one();
+        if self.config.read().resume_last_session {
+            self.playback_save_notify.notify_one();
+        }
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<PlayerSnapshot> {
@@ -286,6 +337,29 @@ impl PlayerController {
 
     pub fn subscribe_position(&self) -> broadcast::Receiver<PositionTick> {
         self.position_tx.subscribe()
+    }
+
+    pub fn subscribe_progress(&self) -> broadcast::Receiver<PlaybackProgress> {
+        self.progress_tx.subscribe()
+    }
+
+    pub fn current_progress(&self) -> PlaybackProgress {
+        let st = self.state.read();
+        let dur_from_audio = self.audio.duration_secs();
+        let duration_secs = if dur_from_audio > 0.5 {
+            dur_from_audio
+        } else {
+            st.index
+                .and_then(|i| st.queue.get(i))
+                .and_then(|t| t.duration_secs)
+                .unwrap_or(0) as f64
+        };
+        PlaybackProgress {
+            position_secs: self.audio.position_secs().min(duration_secs.max(1.0)),
+            duration_secs,
+            is_playing: self.audio.is_playing(),
+            playback_speed: st.playback_speed,
+        }
     }
 
     pub fn config(&self) -> AppConfig {
@@ -353,6 +427,10 @@ impl PlayerController {
             last_error: st.last_error.clone(),
             error_seq: st.error_seq,
             queue_notice: st.queue_notice.clone(),
+            playback_speed: st.playback_speed,
+            sleep_timer_ends_at: st.sleep_timer_ends_at,
+            sleep_timer_end_of_track: st.sleep_timer_end_of_track,
+            crossfade_secs: cfg.crossfade_secs.min(12),
             revision: st.revision,
         }
     }
@@ -371,14 +449,14 @@ impl PlayerController {
         if !self.audio.is_playing() {
             return;
         }
-        let (revision, fallback_dur, resolving) = {
+        let (revision, fallback_dur, resolving, speed) = {
             let st = self.state.read();
             let dur = st
                 .index
                 .and_then(|i| st.queue.get(i))
                 .and_then(|t| t.duration_secs)
                 .unwrap_or(0) as f64;
-            (st.revision, dur, st.resolving)
+            (st.revision, dur, st.resolving, st.playback_speed)
         };
         let dur_audio = self.audio.duration_secs();
         let duration_secs = if dur_audio > 0.5 {
@@ -391,6 +469,7 @@ impl PlayerController {
             duration_secs,
             is_playing: self.audio.is_playing(),
             is_buffering: resolving || self.audio.is_buffering(),
+            playback_speed: speed,
             revision,
         };
         let _ = self.position_tx.send(tick);
@@ -400,6 +479,192 @@ impl PlayerController {
         let mut st = self.state.write();
         st.last_error = Some(message);
         st.error_seq = st.error_seq.saturating_add(1);
+    }
+
+    /// Periodic 250ms housekeeping tick: broadcasts playback progress, enforces the sleep timer,
+    /// stages the next track for true gapless/crossfade transitions, and checkpoints session state.
+    pub async fn tick(self: &Arc<Self>) {
+        // 1. Check wall-clock sleep timer expiration
+        let timer_expired = {
+            let st = self.state.read();
+            st.sleep_timer_ends_at
+                .is_some_and(|ends_at| Utc::now().timestamp() >= ends_at)
+        };
+        if timer_expired {
+            self.want_playing.store(false, Ordering::Relaxed);
+            self.audio.send(AudioCommand::Pause);
+            {
+                let mut st = self.state.write();
+                st.sleep_timer_ends_at = None;
+                st.sleep_timer_end_of_track = false;
+                st.queue_notice = Some("Sleep timer paused playback".to_string());
+            }
+            self.schedule_playback_persist();
+            self.broadcast();
+            return;
+        }
+
+        let is_playing = self.audio.is_playing();
+        if !is_playing {
+            return;
+        }
+
+        // Emit lightweight 250ms position tick for real-time lyrics/scrubber sync
+        self.broadcast_position_tick();
+
+        // Also emit `/progress` heartbeat every 2s for drift-correction listeners
+        let now_secs = Utc::now().timestamp() as u64;
+        let last_prog = self.last_progress_emit.load(Ordering::Relaxed);
+        if now_secs.saturating_sub(last_prog) >= 2 {
+            self.last_progress_emit.store(now_secs, Ordering::Relaxed);
+            let _ = self.progress_tx.send(self.current_progress());
+        }
+
+        // 2. Stage single next track into audio engine when approaching end of current track
+        let (should_stage, active_gen) = {
+            let cfg = self.config.read();
+            let st = self.state.read();
+            let active_gen = self.generation.load(Ordering::Relaxed);
+            let want_seamless = cfg.gapless_playback || cfg.crossfade_secs > 0;
+            let dur = self.audio.duration_secs();
+            let pos = self.audio.position_secs();
+            let lead_secs = (cfg.crossfade_secs as f64 + 4.0).max(8.0);
+            let near_end = dur > 5.0 && (dur - pos) <= lead_secs;
+            let ready_to_stage = want_seamless
+                && near_end
+                && !st.sleep_timer_end_of_track
+                && st.prepared_next.is_none()
+                && st.staging_for_gen != Some(active_gen)
+                && active_gen > 0;
+            (ready_to_stage, active_gen)
+        };
+
+        if should_stage {
+            self.stage_next_track_for_seamless(active_gen);
+        }
+
+        // 3. Periodically checkpoint playback position every 10s
+        let last = self.last_session_save.load(Ordering::Relaxed);
+        if now_secs.saturating_sub(last) >= 10 {
+            self.last_session_save.store(now_secs, Ordering::Relaxed);
+            self.schedule_playback_persist();
+        }
+    }
+
+    fn resolve_next_index(st: &QueueState) -> Option<usize> {
+        match st.repeat {
+            RepeatMode::One => st.index,
+            RepeatMode::All => match st.index {
+                Some(i) if i + 1 < st.queue.len() => Some(i + 1),
+                Some(_) if !st.queue.is_empty() => Some(0),
+                _ => None,
+            },
+            RepeatMode::Off => match st.index {
+                Some(i) if i + 1 < st.queue.len() => Some(i + 1),
+                _ => None,
+            },
+        }
+    }
+
+    fn stage_next_track_for_seamless(self: &Arc<Self>, active_gen: u64) {
+        let target = {
+            let mut st = self.state.write();
+            if st.staging_for_gen == Some(active_gen) || st.prepared_next.is_some() {
+                return;
+            }
+            let Some(next_idx) = Self::resolve_next_index(&st) else {
+                return;
+            };
+            let Some(track) = st.queue.get(next_idx).cloned() else {
+                return;
+            };
+            st.staging_for_gen = Some(active_gen);
+            (next_idx, track)
+        };
+
+        let (next_idx, track) = target;
+        let unique_next_gen = self.next_gen_seq.fetch_add(1, Ordering::Relaxed);
+
+        let me = self.clone();
+        tokio::spawn(async move {
+            let client = me.innertube.read().clone();
+            let cfg = me.config.read().clone();
+            let resolved = StreamResolver::resolve_instant(&track.video_id, &client, &cfg).await;
+
+            // Abort if active track changed or sleep timer end-of-track was armed while resolving
+            if me.generation.load(Ordering::Relaxed) != active_gen {
+                return;
+            }
+            if me.state.read().sleep_timer_end_of_track {
+                return;
+            }
+
+            match resolved {
+                Ok(ResolvedAudio::Direct(stream)) => {
+                    let gain = compute_loudness_gain(
+                        stream.loudness_db,
+                        cfg.loudness_normalization,
+                        cfg.target_loudness_lufs,
+                    );
+                    let prep = PreparedNext {
+                        generation: unique_next_gen,
+                        index: next_idx,
+                        video_id: track.video_id.clone(),
+                        codec_label: Some(stream.codec.clone()),
+                        bitrate_kbps: Some((stream.bitrate / 1000) as u32),
+                        resolver_label: Some(stream.resolver.clone()),
+                        loudness_db: stream.loudness_db,
+                    };
+                    me.state.write().prepared_next = Some(prep);
+                    me.audio.send(AudioCommand::PrepareNext {
+                        stream_url: stream.url,
+                        mime_type: stream.mime_type,
+                        user_agent: stream.user_agent,
+                        loudness_gain: gain,
+                        duration_hint: stream
+                            .duration_secs
+                            .or_else(|| track.duration_secs.map(|d| d as f64)),
+                        generation: unique_next_gen,
+                    });
+                }
+                Ok(ResolvedAudio::Hybrid {
+                    head_bytes,
+                    total_len,
+                    ready,
+                    info,
+                }) => {
+                    let gain = compute_loudness_gain(
+                        info.loudness_db,
+                        cfg.loudness_normalization,
+                        cfg.target_loudness_lufs,
+                    );
+                    let prep = PreparedNext {
+                        generation: unique_next_gen,
+                        index: next_idx,
+                        video_id: track.video_id.clone(),
+                        codec_label: Some(info.codec.clone()),
+                        bitrate_kbps: Some((info.bitrate / 1000) as u32),
+                        resolver_label: Some(info.resolver.clone()),
+                        loudness_db: info.loudness_db,
+                    };
+                    me.state.write().prepared_next = Some(prep);
+                    me.audio.send(AudioCommand::PrepareNextHybrid {
+                        head_bytes,
+                        total_len,
+                        ready,
+                        mime_type: info.mime_type,
+                        loudness_gain: gain,
+                        duration_hint: info
+                            .duration_secs
+                            .or_else(|| track.duration_secs.map(|d| d as f64)),
+                        generation: unique_next_gen,
+                    });
+                }
+                Err(e) => {
+                    warn!("Seamless next-track stage failed for {}: {e}", track.video_id);
+                }
+            }
+        });
     }
 
     pub async fn get_current_artwork(&self) -> Option<(Vec<u8>, String)> {
@@ -459,27 +724,55 @@ impl PlayerController {
                     self.has_loaded_source.store(true, Ordering::Relaxed);
                     self.schedule_playback_persist();
                     self.broadcast();
-
-                    // Proactively extend Up Next via YouTube Music radio when approaching the end of a playlist
-                    let should_extend = {
-                        let st = self.state.read();
-                        st.autoplay
-                            && st.repeat == RepeatMode::Off
-                            && st.index.is_some_and(|i| i + 2 >= st.queue.len())
-                    };
-                    if should_extend {
-                        let me_ext = self.clone();
-                        tokio::spawn(async move {
-                            me_ext.extend_queue_with_radio().await;
-                        });
-                    }
-                    if self.config.read().gapless_playback {
-                        let me = self.clone();
-                        tokio::spawn(async move {
-                            me.prefetch_next_track().await;
-                        });
-                    }
+                    self.schedule_post_start_tasks();
                 }
+            }
+            AudioEvent::GaplessTransitioned {
+                generation,
+                duration_secs,
+            } => {
+                let transitioned_track = {
+                    let mut st = self.state.write();
+                    let Some(prep) = st.prepared_next.take() else {
+                        return;
+                    };
+                    if prep.generation != generation {
+                        return;
+                    }
+                    self.generation.store(generation, Ordering::Relaxed);
+                    self.has_loaded_source.store(true, Ordering::Relaxed);
+                    let resolved_idx = if st
+                        .queue
+                        .get(prep.index)
+                        .is_some_and(|t| t.video_id == prep.video_id)
+                    {
+                        Some(prep.index)
+                    } else {
+                        st.queue.iter().position(|t| t.video_id == prep.video_id)
+                    };
+                    if let Some(idx) = resolved_idx {
+                        st.index = Some(idx);
+                    }
+                    st.staging_for_gen = None;
+                    st.codec_label = prep.codec_label;
+                    st.bitrate_kbps = prep.bitrate_kbps;
+                    st.resolver_label = prep.resolver_label;
+                    st.loudness_db = prep.loudness_db;
+                    st.last_error = None;
+                    st.queue_notice = None;
+                    st.index.and_then(|i| st.queue.get(i)).cloned()
+                };
+                info!("Seamless gapless/crossfade transition (gen {generation}, dur {duration_secs:.1}s)");
+                if let Some(track) = transitioned_track {
+                    tokio::task::spawn_blocking(move || {
+                        if let Ok(db) = AppDb::open() {
+                            let _ = db.record_local_play(&track);
+                        }
+                    });
+                }
+                self.schedule_playback_persist();
+                self.broadcast();
+                self.schedule_post_start_tasks();
             }
             AudioEvent::TrackEnded { generation } => {
                 if generation == self.generation.load(Ordering::Relaxed) {
@@ -507,8 +800,50 @@ impl PlayerController {
         }
     }
 
+    fn schedule_post_start_tasks(self: &Arc<Self>) {
+        // Proactively extend Up Next via YouTube Music radio when approaching the end of a playlist
+        let should_extend = {
+            let st = self.state.read();
+            st.autoplay
+                && st.repeat == RepeatMode::Off
+                && st.index.is_some_and(|i| i + 2 >= st.queue.len())
+        };
+        if should_extend {
+            let me_ext = self.clone();
+            tokio::spawn(async move {
+                me_ext.extend_queue_with_radio().await;
+            });
+        }
+        let cfg = self.config.read();
+        if cfg.gapless_playback || cfg.crossfade_secs > 0 {
+            let me = self.clone();
+            tokio::spawn(async move {
+                me.prefetch_next_track().await;
+            });
+        }
+    }
+
     async fn advance_on_track_end(self: &Arc<Self>, ended_gen: u64) {
         if self.generation.load(Ordering::Relaxed) != ended_gen {
+            return;
+        }
+        // Sleep timer "End of Track": pause cleanly at the end of the finishing song
+        let stop_for_sleep = {
+            let mut st = self.state.write();
+            if st.sleep_timer_end_of_track {
+                st.sleep_timer_end_of_track = false;
+                st.sleep_timer_ends_at = None;
+                st.queue_notice = Some("Sleep timer paused at end of track".to_string());
+                true
+            } else {
+                false
+            }
+        };
+        if stop_for_sleep {
+            self.want_playing.store(false, Ordering::Relaxed);
+            self.audio.send(AudioCommand::Pause);
+            self.schedule_playback_persist();
+            self.broadcast();
             return;
         }
         let repeat = self.state.read().repeat.clone();
@@ -587,7 +922,11 @@ impl PlayerController {
             if added > 0 {
                 self.schedule_playback_persist();
                 self.broadcast();
-                if self.config.read().gapless_playback {
+                let want_prefetch = {
+                    let cfg = self.config.read();
+                    cfg.gapless_playback || cfg.crossfade_secs > 0
+                };
+                if want_prefetch {
                     self.prefetch_next_track().await;
                 }
             }
@@ -653,6 +992,8 @@ impl PlayerController {
     }
 
     async fn prefetch_next_track(self: &Arc<Self>) {
+        // Wait briefly before prefetching the single immediate next track so rapid skipping
+        // never triggers unnecessary YouTube requests.
         let gen = self.generation.load(Ordering::Relaxed);
         tokio::time::sleep(std::time::Duration::from_secs(6)).await;
         if self.generation.load(Ordering::Relaxed) != gen || !self.audio.is_playing() {
@@ -660,8 +1001,8 @@ impl PlayerController {
         }
         let next_vid: Option<String> = {
             let st = self.state.read();
-            st.index
-                .and_then(|i| st.queue.get(i + 1))
+            Self::resolve_next_index(&st)
+                .and_then(|i| st.queue.get(i))
                 .map(|t| t.video_id.clone())
         };
         if let Some(vid) = next_vid {
@@ -669,6 +1010,14 @@ impl PlayerController {
             let cfg = self.config.read().clone();
             StreamResolver::prewarm(vid, client, cfg).await;
         }
+    }
+
+    fn invalidate_staged_next(&self) {
+        let mut st = self.state.write();
+        st.prepared_next = None;
+        st.staging_for_gen = None;
+        drop(st);
+        self.audio.send(AudioCommand::CancelNext);
     }
 
     fn spawn_radio_population(self: &Arc<Self>, track: &Track, expected_gen: u64) {
@@ -777,6 +1126,7 @@ impl PlayerController {
             DaemonCommand::PlayQueueIndex { index } => {
                 let len = self.state.read().queue.len();
                 if index < len {
+                    self.state.write().pending_resume = None;
                     self.play_index(index).await;
                 }
             }
@@ -928,6 +1278,9 @@ impl PlayerController {
                         st.original_queue.push(track);
                     }
                 }
+                if play_next {
+                    self.invalidate_staged_next();
+                }
                 self.schedule_playback_persist();
                 self.broadcast();
             }
@@ -964,6 +1317,7 @@ impl PlayerController {
                         }
                     }
                 }
+                self.invalidate_staged_next();
                 if let Some(i) = should_play_new {
                     self.play_index(i).await;
                 } else {
@@ -994,6 +1348,7 @@ impl PlayerController {
                         }
                     }
                 }
+                self.invalidate_staged_next();
                 self.schedule_playback_persist();
                 self.broadcast();
             }
@@ -1011,6 +1366,7 @@ impl PlayerController {
                         st.pending_resume = None;
                     }
                 }
+                self.invalidate_staged_next();
                 self.schedule_playback_persist();
                 self.broadcast();
             }
@@ -1066,11 +1422,13 @@ impl PlayerController {
                 self.broadcast();
             }
             DaemonCommand::Next => {
+                self.state.write().pending_resume = None;
                 self.skip_next().await;
             }
             DaemonCommand::Previous => {
                 if self.audio.position_secs() > 3.5 {
                     if self.has_loaded_source.load(Ordering::Relaxed) {
+                        self.invalidate_staged_next();
                         self.audio.send(AudioCommand::Seek(0.0));
                     } else {
                         let dur = {
@@ -1092,6 +1450,7 @@ impl PlayerController {
                     self.broadcast();
                     return Ok(());
                 }
+                self.state.write().pending_resume = None;
                 let prev_idx = {
                     let st = self.state.read();
                     match st.index {
@@ -1111,6 +1470,7 @@ impl PlayerController {
                 if position_secs.is_finite() {
                     let clamped = position_secs.max(0.0);
                     if self.has_loaded_source.load(Ordering::Relaxed) {
+                        self.invalidate_staged_next();
                         self.audio.send(AudioCommand::Seek(clamped));
                     } else {
                         let (target, effective_dur) = {
@@ -1211,6 +1571,7 @@ impl PlayerController {
                         }
                     }
                 }
+                self.invalidate_staged_next();
                 self.schedule_playback_persist();
                 self.broadcast();
             }
@@ -1223,11 +1584,13 @@ impl PlayerController {
                         RepeatMode::One => RepeatMode::Off,
                     };
                 }
+                self.invalidate_staged_next();
                 self.schedule_playback_persist();
                 self.broadcast();
             }
             DaemonCommand::SetRepeat { mode } => {
                 self.state.write().repeat = mode;
+                self.invalidate_staged_next();
                 self.schedule_playback_persist();
                 self.broadcast();
             }
@@ -1264,6 +1627,42 @@ impl PlayerController {
                     self.skip_next().await;
                 }
             }
+            DaemonCommand::SetPlaybackSpeed { speed } => {
+                if !speed.is_finite() {
+                    return Err("Invalid playback speed".to_string());
+                }
+                let clamped = (speed.clamp(0.5, 2.0) * 20.0).round() / 20.0;
+                self.state.write().playback_speed = clamped;
+                self.audio.send(AudioCommand::SetPlaybackSpeed(clamped));
+                self.schedule_config_persist();
+                self.broadcast();
+            }
+            DaemonCommand::SetSleepTimer {
+                minutes,
+                end_of_track,
+            } => {
+                {
+                    let mut st = self.state.write();
+                    if end_of_track {
+                        st.sleep_timer_end_of_track = true;
+                        st.sleep_timer_ends_at = None;
+                        st.queue_notice = Some("Sleep timer set for end of track".to_string());
+                    } else if let Some(mins) = minutes.filter(|&m| m > 0) {
+                        st.sleep_timer_end_of_track = false;
+                        st.sleep_timer_ends_at =
+                            Some(Utc::now().timestamp() + (mins as i64) * 60);
+                        st.queue_notice = Some(format!("Sleep timer set for {mins} min"));
+                    } else {
+                        st.sleep_timer_end_of_track = false;
+                        st.sleep_timer_ends_at = None;
+                        st.queue_notice = Some("Sleep timer cancelled".to_string());
+                    }
+                }
+                if end_of_track {
+                    self.invalidate_staged_next();
+                }
+                self.broadcast();
+            }
             DaemonCommand::ReloadConfig => {
                 if let Ok(new_cfg) = AppConfig::load_or_default() {
                     let old_device = self.config.read().output_device.clone();
@@ -1273,14 +1672,23 @@ impl PlayerController {
                         new_cfg.loudness_normalization,
                         new_cfg.target_loudness_lufs,
                     );
+                    let speed = new_cfg.playback_speed.clamp(0.5, 2.0);
+                    let crossfade = new_cfg.crossfade_secs.min(12);
                     self.audio.send(AudioCommand::SetEq(new_cfg.eq.clone()));
                     self.audio.send(AudioCommand::SetLoudnessGain(gain));
+                    self.audio.send(AudioCommand::SetPlaybackSpeed(speed));
+                    self.audio.send(AudioCommand::SetCrossfadeSecs(crossfade));
                     if old_device != new_cfg.output_device {
                         self.audio
                             .send(AudioCommand::SetOutputDevice(new_cfg.output_device.clone()));
                     }
-                    self.state.write().autoplay = new_cfg.autoplay_radio;
+                    {
+                        let mut st = self.state.write();
+                        st.autoplay = new_cfg.autoplay_radio;
+                        st.playback_speed = speed;
+                    }
                     *self.config.write() = new_cfg;
+                    self.scrobbler_reload.notify_one();
                     self.broadcast();
                 }
             }
@@ -1310,19 +1718,16 @@ impl PlayerController {
                     info!("Daemon reloaded Google auth session from DPAPI vault");
                 }
             }
+            DaemonCommand::ReloadScrobblers => {
+                self.scrobbler_reload.notify_one();
+            }
             DaemonCommand::PrewarmTracks { video_ids } => {
                 if self.config.read().gapless_playback {
                     let client = self.innertube.read().clone();
                     let cfg = self.config.read().clone();
-                    for vid in video_ids
-                        .into_iter()
-                        .filter(|v| is_valid_video_id(v))
-                        .take(2)
-                    {
-                        let c = client.clone();
-                        let cf = cfg.clone();
+                    if let Some(vid) = video_ids.into_iter().find(|v| is_valid_video_id(v)) {
                         tokio::spawn(async move {
-                            StreamResolver::prewarm(vid, c, cf).await;
+                            StreamResolver::prewarm(vid, client, cfg).await;
                         });
                     }
                 }
@@ -1357,20 +1762,22 @@ impl PlayerController {
             }
             DaemonCommand::Shutdown => {
                 // Save current track, position, and queue before Stop zeroes position_ms
-                let snapshot = self.build_persisted_playback_state();
-                let _ = tokio::task::spawn_blocking(move || {
-                    if let Ok(db) = AppDb::open() {
-                        match snapshot {
-                            Some(s) => {
-                                let _ = db.save_playback_state(&s);
-                            }
-                            None => {
-                                let _ = db.clear_playback_state();
+                if self.config.read().resume_last_session {
+                    let snapshot = self.build_saved_session_state();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Ok(db) = AppDb::open() {
+                            match snapshot {
+                                Some(s) => {
+                                    let _ = db.save_session_state(&s);
+                                }
+                                None => {
+                                    let _ = db.clear_session_state();
+                                }
                             }
                         }
-                    }
-                })
-                .await;
+                    })
+                    .await;
+                }
                 self.has_loaded_source.store(false, Ordering::Relaxed);
                 self.want_playing.store(false, Ordering::Relaxed);
                 self.audio.send(AudioCommand::Stop);
@@ -1444,6 +1851,8 @@ impl PlayerController {
             st.resolving = true;
             st.last_error = None;
             st.queue_notice = None;
+            st.prepared_next = None;
+            st.staging_for_gen = None;
             let dur = {
                 let d = self.audio.duration_secs();
                 if d > 0.5 && resume.is_some() {

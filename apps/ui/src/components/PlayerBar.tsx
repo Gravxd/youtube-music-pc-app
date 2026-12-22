@@ -17,19 +17,25 @@ import {
   Sliders,
   Loader2,
   Music,
+  Moon,
+  Gauge,
+  PictureInPicture2,
+  Maximize2,
 } from "lucide-react";
 import type { LikeStatus, PlayerSnapshot, Route } from "../types";
 import { formatArtists, formatDuration } from "../types";
 import { usePlaybackPosition } from "../positionStore";
-import { Artwork } from "./HomeView";
+import { Artwork, thumb } from "./HomeView";
 
 interface PlayerBarProps {
   snapshot: PlayerSnapshot;
   likeOverride?: LikeStatus;
-  drawerTab: "queue" | "lyrics" | "related" | null;
+  drawerTab: "queue" | "lyrics" | "related" | "recent" | null;
   eqEnabled: boolean;
   onToggleDrawer: (tab: "queue" | "lyrics") => void;
   onOpenEq: () => void;
+  onOpenMiniPlayer: () => void;
+  onOpenNowPlaying: () => void;
   onTogglePlay: () => void;
   onNext: () => void;
   onPrev: () => void;
@@ -40,8 +46,13 @@ interface PlayerBarProps {
   onCycleRepeat: () => void;
   onToggleLike: () => void;
   onDislike: () => void;
+  onSetSpeed: (speed: number) => void;
+  onSetSleepTimer: (minutes: number | null, endOfTrack?: boolean) => void;
   onNavigate: (r: Route) => void;
 }
+
+const SPEED_PRESETS = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
+const SLEEP_PRESETS = [15, 30, 45, 60];
 
 export const PlayerBar = memo(function PlayerBar({
   snapshot,
@@ -50,6 +61,8 @@ export const PlayerBar = memo(function PlayerBar({
   eqEnabled,
   onToggleDrawer,
   onOpenEq,
+  onOpenMiniPlayer,
+  onOpenNowPlaying,
   onTogglePlay,
   onNext,
   onPrev,
@@ -60,11 +73,16 @@ export const PlayerBar = memo(function PlayerBar({
   onCycleRepeat,
   onToggleLike,
   onDislike,
+  onSetSpeed,
+  onSetSleepTimer,
   onNavigate,
 }: PlayerBarProps) {
   const pos = usePlaybackPosition();
   const [scrubPos, setScrubPos] = useState<number | null>(null);
   const [dragVolume, setDragVolume] = useState<number | null>(null);
+  const [openMenu, setOpenMenu] = useState<"speed" | "sleep" | null>(null);
+  const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
+  const popoverRef = useRef<HTMLDivElement>(null);
   const volInFlight = useRef(false);
   const pendingVol = useRef<number | null>(null);
 
@@ -75,6 +93,24 @@ export const PlayerBar = memo(function PlayerBar({
   useEffect(() => {
     setScrubPos(null);
   }, [videoId]);
+
+  useEffect(() => {
+    if (!openMenu) return;
+    const onDown = (e: MouseEvent) => {
+      if (popoverRef.current && !popoverRef.current.contains(e.target as Node)) {
+        setOpenMenu(null);
+      }
+    };
+    window.addEventListener("mousedown", onDown);
+    return () => window.removeEventListener("mousedown", onDown);
+  }, [openMenu]);
+
+  useEffect(() => {
+    if (!snapshot.sleep_timer_ends_at) return;
+    setNowSec(Math.floor(Date.now() / 1000));
+    const id = window.setInterval(() => setNowSec(Math.floor(Date.now() / 1000)), 5000);
+    return () => window.clearInterval(id);
+  }, [snapshot.sleep_timer_ends_at]);
 
   const commitScrub = useCallback(() => {
     setScrubPos((current) => {
@@ -115,6 +151,13 @@ export const PlayerBar = memo(function PlayerBar({
   const effectiveLike = likeOverride ?? track?.like_status ?? "indifferent";
   const isLiked = effectiveLike === "liked";
   const isDisliked = effectiveLike === "disliked";
+  const speed = snapshot.playback_speed || 1.0;
+  const speedActive = Math.abs(speed - 1.0) > 0.01;
+
+  const sleepRemainingMins = snapshot.sleep_timer_ends_at
+    ? Math.max(1, Math.ceil((snapshot.sleep_timer_ends_at - nowSec) / 60))
+    : null;
+  const sleepActive = Boolean(snapshot.sleep_timer_end_of_track || sleepRemainingMins);
 
   const displayedVolume = dragVolume ?? (snapshot.muted ? 0 : snapshot.volume);
   const VolIcon =
@@ -128,7 +171,13 @@ export const PlayerBar = memo(function PlayerBar({
   const keepSpaceFree = (e: React.MouseEvent) => e.preventDefault();
 
   return (
-    <footer className="h-[88px] shrink-0 bg-[#121212] border-t border-white/[0.08] px-4 flex flex-col justify-center relative">
+    <footer
+      className="h-[88px] shrink-0 bg-[#121212] border-t border-white/[0.08] px-4 flex flex-col justify-center relative"
+      style={{
+        backgroundImage:
+          "linear-gradient(90deg, rgba(var(--ytm-ambient-rgb, 255 0 51), 0.1) 0%, transparent 38%, transparent 100%)",
+      }}
+    >
       {/* YouTube Music signature red scrub bar along top edge */}
       <div className="absolute top-0 left-0 right-0 h-2 group cursor-pointer">
         <div className="h-[2px] group-hover:h-[4px] transition-all bg-white/15 w-full relative">
@@ -159,11 +208,24 @@ export const PlayerBar = memo(function PlayerBar({
       <div className="flex items-center justify-between gap-4">
         {/* Left: Track Info + Like/Dislike */}
         <div className="flex items-center gap-3 w-[30%] min-w-[200px]">
-          <Artwork
-            src={track?.thumbnail_url ?? null}
-            icon={Music}
-            className="w-12 h-12 rounded-lg shrink-0 border border-white/[0.08]"
-          />
+          <button
+            type="button"
+            disabled={!track}
+            onClick={onOpenNowPlaying}
+            title={track ? "Open Full-Screen Now Playing" : undefined}
+            className="relative group shrink-0 rounded-lg overflow-hidden disabled:pointer-events-none"
+          >
+            <Artwork
+              src={thumb(track?.thumbnail_url ?? null, 128)}
+              icon={Music}
+              className="w-12 h-12 rounded-lg border border-white/[0.08]"
+            />
+            {track && (
+              <span className="absolute inset-0 bg-black/55 opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity">
+                <Maximize2 className="w-4 h-4 text-white" />
+              </span>
+            )}
+          </button>
 
           {track ? (
             <>
@@ -317,11 +379,134 @@ export const PlayerBar = memo(function PlayerBar({
           </div>
         </div>
 
-        {/* Right: Lyrics, Queue, EQ, Volume */}
-        <div className="flex items-center justify-end gap-1.5 w-[30%] min-w-[200px]">
+        {/* Right: Speed, Sleep Timer, Lyrics, Queue, EQ, Mini-Player, Full-Screen, Volume */}
+        <div
+          ref={popoverRef}
+          className="flex items-center justify-end gap-1 w-[34%] min-w-[260px] relative"
+        >
+          {/* Speed Popover */}
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setOpenMenu((m) => (m === "speed" ? null : "speed"))}
+              className={`px-2 py-1.5 rounded-md text-xs font-medium tabular-nums flex items-center gap-1 transition-colors ${
+                speedActive || openMenu === "speed"
+                  ? "text-accent bg-accent/15"
+                  : "text-zinc-400 hover:text-white hover:bg-white/[0.06]"
+              }`}
+              title="Playback speed (0.5x–2.0x)"
+            >
+              <Gauge className="w-3.5 h-3.5" />
+              {speedActive && <span>{speed.toFixed(2).replace(/\.00$/, "")}x</span>}
+            </button>
+            {openMenu === "speed" && (
+              <div className="absolute bottom-11 right-0 z-40 w-56 rounded-xl bg-surface-2 border border-white/[0.12] shadow-2xl p-3 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-white">Playback Speed</span>
+                  <span className="text-xs font-semibold text-accent tabular-nums">
+                    {speed.toFixed(2).replace(/\.00$/, "")}x
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0.5}
+                  max={2.0}
+                  step={0.05}
+                  value={speed}
+                  onChange={(e) => onSetSpeed(Number(e.target.value))}
+                  className="ytm-slider w-full"
+                  aria-label="Playback speed"
+                />
+                <div className="grid grid-cols-4 gap-1">
+                  {SPEED_PRESETS.map((s) => (
+                    <button
+                      key={s}
+                      type="button"
+                      onClick={() => onSetSpeed(s)}
+                      className={`py-1 rounded-md text-[0.7rem] font-medium tabular-nums transition-colors ${
+                        Math.abs(speed - s) < 0.01
+                          ? "bg-accent text-white"
+                          : "bg-surface-0 text-zinc-300 hover:bg-surface-3"
+                      }`}
+                    >
+                      {s}x
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Sleep Timer Popover */}
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setOpenMenu((m) => (m === "sleep" ? null : "sleep"))}
+              className={`px-2 py-1.5 rounded-md text-xs font-medium tabular-nums flex items-center gap-1 transition-colors ${
+                sleepActive || openMenu === "sleep"
+                  ? "text-accent bg-accent/15"
+                  : "text-zinc-400 hover:text-white hover:bg-white/[0.06]"
+              }`}
+              title="Sleep timer"
+            >
+              <Moon className="w-3.5 h-3.5" />
+              {snapshot.sleep_timer_end_of_track ? (
+                <span>End</span>
+              ) : sleepRemainingMins ? (
+                <span>{sleepRemainingMins}m</span>
+              ) : null}
+            </button>
+            {openMenu === "sleep" && (
+              <div className="absolute bottom-11 right-0 z-40 w-48 rounded-xl bg-surface-2 border border-white/[0.12] shadow-2xl p-2 space-y-0.5">
+                <div className="px-2 py-1 text-[0.7rem] font-semibold uppercase tracking-wider text-zinc-400">
+                  Sleep Timer
+                </div>
+                {SLEEP_PRESETS.map((mins) => (
+                  <button
+                    key={mins}
+                    type="button"
+                    onClick={() => {
+                      onSetSleepTimer(mins, false);
+                      setOpenMenu(null);
+                    }}
+                    className="w-full text-left px-2.5 py-1.5 rounded-lg text-xs text-zinc-200 hover:bg-white/[0.07] transition-colors"
+                  >
+                    {mins} minutes
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  onClick={() => {
+                    onSetSleepTimer(null, true);
+                    setOpenMenu(null);
+                  }}
+                  className={`w-full text-left px-2.5 py-1.5 rounded-lg text-xs transition-colors ${
+                    snapshot.sleep_timer_end_of_track
+                      ? "bg-accent/15 text-accent font-medium"
+                      : "text-zinc-200 hover:bg-white/[0.07]"
+                  }`}
+                >
+                  End of current track
+                </button>
+                {sleepActive && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onSetSleepTimer(null, false);
+                      setOpenMenu(null);
+                    }}
+                    className="w-full text-left px-2.5 py-1.5 rounded-lg text-xs text-rose-400 hover:bg-rose-500/10 border-t border-white/[0.06] mt-1 pt-2 transition-colors"
+                  >
+                    Turn off timer
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+
           <button
             onClick={() => onToggleDrawer("lyrics")}
-            className={`p-2 rounded-md transition-colors ${
+            className={`p-1.5 rounded-md transition-colors ${
               drawerTab === "lyrics"
                 ? "text-accent bg-accent/15"
                 : "text-zinc-400 hover:text-white hover:bg-white/[0.06]"
@@ -334,20 +519,20 @@ export const PlayerBar = memo(function PlayerBar({
           </button>
           <button
             onClick={() => onToggleDrawer("queue")}
-            className={`p-2 rounded-md transition-colors ${
-              drawerTab === "queue"
+            className={`p-1.5 rounded-md transition-colors ${
+              drawerTab === "queue" || drawerTab === "recent"
                 ? "text-accent bg-accent/15"
                 : "text-zinc-400 hover:text-white hover:bg-white/[0.06]"
             }`}
-            title="Up Next Queue"
-            aria-label="Up Next Queue"
-            aria-pressed={drawerTab === "queue"}
+            title="Up Next & Recently Played"
+            aria-label="Up Next & Recently Played"
+            aria-pressed={drawerTab === "queue" || drawerTab === "recent"}
           >
             <ListMusic className="w-4 h-4" />
           </button>
           <button
             onClick={onOpenEq}
-            className={`p-2 rounded-md transition-colors ${
+            className={`p-1.5 rounded-md transition-colors ${
               eqEnabled
                 ? "text-accent bg-accent/15"
                 : "text-zinc-400 hover:text-white hover:bg-white/[0.06]"
@@ -357,8 +542,25 @@ export const PlayerBar = memo(function PlayerBar({
           >
             <Sliders className="w-4 h-4" />
           </button>
+          <button
+            type="button"
+            onClick={onOpenMiniPlayer}
+            className="p-1.5 rounded-md text-zinc-400 hover:text-white hover:bg-white/[0.06] transition-colors"
+            title="Pop out Always-on-Top Mini-Player"
+          >
+            <PictureInPicture2 className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
+            disabled={!track}
+            onClick={onOpenNowPlaying}
+            className="p-1.5 rounded-md text-zinc-400 hover:text-white hover:bg-white/[0.06] disabled:opacity-30 transition-colors"
+            title="Full-Screen Now Playing & Lyrics"
+          >
+            <Maximize2 className="w-3.5 h-3.5" />
+          </button>
 
-          <div className="flex items-center gap-1.5 pl-1.5 ml-1 border-l border-white/[0.06]">
+          <div className="flex items-center gap-1.5 pl-1.5 ml-0.5 border-l border-white/[0.06]">
             <button
               onMouseDown={keepSpaceFree}
               onClick={onToggleMute}
@@ -375,11 +577,11 @@ export const PlayerBar = memo(function PlayerBar({
               step={0.01}
               value={displayedVolume}
               onChange={(e) => handleVolumeChange(Number(e.target.value))}
-              className="ytm-slider w-24"
+              className="ytm-slider w-20 xl:w-24"
               aria-label="Volume"
               aria-valuetext={`${Math.round(displayedVolume * 100)}%`}
             />
-            <span className="text-xs tabular-nums text-zinc-400 w-9 text-right">
+            <span className="text-xs tabular-nums text-zinc-400 w-9 text-right hidden xl:inline">
               {Math.round(displayedVolume * 100)}%
             </span>
           </div>

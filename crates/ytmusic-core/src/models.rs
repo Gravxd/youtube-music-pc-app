@@ -245,7 +245,11 @@ pub struct StreamInfo {
     pub user_agent: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+fn default_playback_speed() -> f32 {
+    1.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlayerSnapshot {
     pub daemon_running: bool,
     pub is_playing: bool,
@@ -270,7 +274,48 @@ pub struct PlayerSnapshot {
     pub error_seq: u64,
     #[serde(default)]
     pub queue_notice: Option<String>,
+    #[serde(default = "default_playback_speed")]
+    pub playback_speed: f32,
+    #[serde(default)]
+    pub sleep_timer_ends_at: Option<i64>,
+    #[serde(default)]
+    pub sleep_timer_end_of_track: bool,
+    #[serde(default)]
+    pub crossfade_secs: u8,
     pub revision: u64,
+}
+
+impl Default for PlayerSnapshot {
+    fn default() -> Self {
+        Self {
+            daemon_running: false,
+            is_playing: false,
+            is_buffering: false,
+            current_track: None,
+            position_secs: 0.0,
+            duration_secs: 0.0,
+            volume: 0.75,
+            muted: false,
+            shuffle: false,
+            repeat: RepeatMode::Off,
+            autoplay: true,
+            queue: Vec::new(),
+            queue_index: None,
+            codec_label: None,
+            bitrate_kbps: None,
+            resolver_label: None,
+            loudness_db: None,
+            output_device: None,
+            last_error: None,
+            error_seq: 0,
+            queue_notice: None,
+            playback_speed: 1.0,
+            sleep_timer_ends_at: None,
+            sleep_timer_end_of_track: false,
+            crossfade_secs: 0,
+            revision: 0,
+        }
+    }
 }
 
 /// Lightweight 250ms SSE tick payload so playing updates never clone or serialize the full queue.
@@ -280,14 +325,24 @@ pub struct PositionTick {
     pub duration_secs: f64,
     pub is_playing: bool,
     pub is_buffering: bool,
+    #[serde(default = "default_playback_speed")]
+    pub playback_speed: f32,
     pub revision: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlaybackProgress {
+    pub position_secs: f64,
+    pub duration_secs: f64,
+    pub is_playing: bool,
+    pub playback_speed: f32,
 }
 
 /// Snapshot of the player's queue and playback position persisted across restarts.
 /// Restored paused on next launch so the user sees their last track & timestamp without auto-playing.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
-pub struct PersistedPlaybackState {
+pub struct SavedSessionState {
     pub queue: Vec<Track>,
     pub original_queue: Vec<Track>,
     pub index: Option<usize>,
@@ -298,19 +353,70 @@ pub struct PersistedPlaybackState {
     pub autoplay: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistoryEntry {
+    pub track: Track,
+    pub played_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TopTrackStat {
+    pub track: Track,
+    pub play_count: u64,
+    pub total_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TopArtistStat {
+    pub name: String,
+    pub browse_id: Option<String>,
+    pub thumbnail_url: Option<String>,
+    pub play_count: u64,
+    pub total_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DailyPlayStat {
+    pub date: String,
+    pub play_count: u64,
+    pub duration_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ListeningStats {
+    pub total_plays: u64,
+    pub total_duration_secs: u64,
+    pub unique_tracks: u64,
+    pub unique_artists: u64,
+    pub top_tracks: Vec<TopTrackStat>,
+    pub top_artists: Vec<TopArtistStat>,
+    pub daily_plays: Vec<DailyPlayStat>,
+    pub peak_hour: Option<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ScrobblerStatus {
+    pub lastfm_connected: bool,
+    pub lastfm_username: Option<String>,
+    pub lastfm_has_keys: bool,
+    pub listenbrainz_connected: bool,
+    pub listenbrainz_username: Option<String>,
+    pub dpapi_encrypted: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn persisted_playback_state_roundtrip() {
+    fn saved_session_state_roundtrip() {
         let track = Track {
             video_id: "dQw4w9WgXcQ".to_string(),
             title: "Test Track".to_string(),
             duration_secs: Some(212),
             ..Default::default()
         };
-        let state = PersistedPlaybackState {
+        let state = SavedSessionState {
             queue: vec![track.clone()],
             original_queue: vec![track],
             index: Some(0),
@@ -321,7 +427,7 @@ mod tests {
             autoplay: false,
         };
         let json = serde_json::to_string(&state).unwrap();
-        let parsed: PersistedPlaybackState = serde_json::from_str(&json).unwrap();
+        let parsed: SavedSessionState = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.queue.len(), 1);
         assert_eq!(parsed.queue[0].video_id, "dQw4w9WgXcQ");
         assert_eq!(parsed.index, Some(0));

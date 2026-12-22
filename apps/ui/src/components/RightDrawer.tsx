@@ -5,21 +5,35 @@ import {
   ListMusic,
   Mic2,
   Sparkles,
+  History,
   Play,
   ArrowUp,
   ArrowDown,
   Loader2,
 } from "lucide-react";
 import { api } from "../api";
-import type { HomeShelf, LyricsResult, PlayerSnapshot, Route, Track } from "../types";
+import type { HistoryEntry, HomeShelf, LyricsResult, PlayerSnapshot, Route, Track } from "../types";
 import { formatArtists, formatDuration } from "../types";
 import { positionStore, usePlaybackPosition } from "../positionStore";
 import { Artwork, routeForItem, thumb } from "./HomeView";
 
+export type DrawerTab = "queue" | "recent" | "lyrics" | "related";
+
+// Anticipate lyric highlights slightly (like Spotify) to offset WASAPI buffer + visual transition latency
+const LYRICS_LOOKAHEAD_MS = 220;
+
+function formatRelativeTime(unixSecs: number): string {
+  const diff = Math.max(0, Math.floor(Date.now() / 1000) - unixSecs);
+  if (diff < 60) return "Just now";
+  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
+  return `${Math.floor(diff / 86400)}d ago`;
+}
+
 interface RightDrawerProps {
-  tab: "queue" | "lyrics" | "related";
+  tab: DrawerTab;
   snapshot: PlayerSnapshot;
-  onChangeTab: (tab: "queue" | "lyrics" | "related") => void;
+  onChangeTab: (tab: DrawerTab) => void;
   onClose: () => void;
   onPlayQueueIndex: (index: number) => void;
   onRemoveQueueItem: (index: number) => void;
@@ -157,16 +171,17 @@ function LyricsPanel({
     };
   }, [scrollContainerRef]);
 
-  // Keep a single stable 80ms clock interval while playing (reads latest tick from positionStore)
+  // 60fps requestAnimationFrame clock while playing for Spotify-tight lyric sync
   useEffect(() => {
-    setLivePosSecs(positionStore.getSnapshot().positionSecs);
+    setLivePosSecs(positionStore.getInterpolatedSecs());
     if (!pos.isPlaying) return;
-    const id = window.setInterval(() => {
-      const latest = positionStore.getSnapshot();
-      const elapsed = Math.max(0, (performance.now() - latest.updatedAt) / 1000);
-      setLivePosSecs(latest.isPlaying ? latest.positionSecs + elapsed : latest.positionSecs);
-    }, 80);
-    return () => window.clearInterval(id);
+    let rafId = 0;
+    const step = () => {
+      setLivePosSecs(positionStore.getInterpolatedSecs());
+      rafId = requestAnimationFrame(step);
+    };
+    rafId = requestAnimationFrame(step);
+    return () => cancelAnimationFrame(rafId);
   }, [pos.isPlaying, vid]);
 
   // Immediately snap displayed position on seek while paused
@@ -205,7 +220,7 @@ function LyricsPanel({
     };
   }, [vid]);
 
-  const posMs = livePosSecs * 1000;
+  const posMs = livePosSecs * 1000 + LYRICS_LOOKAHEAD_MS;
 
   const activeLineIdx = useMemo(() => {
     if (!lyrics?.has_timestamps || lyrics.lines.length === 0) return -1;
@@ -265,7 +280,7 @@ function LyricsPanel({
               ref={active ? activeLineRef : null}
               type="button"
               onClick={() => onSeek(line.start_ms / 1000)}
-              className={`w-full text-left px-2 py-1.5 rounded-lg transition-all duration-200 ${
+              className={`w-full text-left px-2 py-1.5 rounded-lg transition-all duration-150 ${
                 active
                   ? "text-white text-[0.95rem] font-bold bg-white/[0.06] scale-[1.01] origin-left"
                   : past
@@ -324,11 +339,32 @@ export const RightDrawer = memo(function RightDrawer({
 }: RightDrawerProps) {
   const [related, setRelated] = useState<HomeShelf[]>([]);
   const [relatedLoading, setRelatedLoading] = useState(false);
+  const [recent, setRecent] = useState<HistoryEntry[]>([]);
+  const [recentLoading, setRecentLoading] = useState(false);
   const bodyRef = useRef<HTMLDivElement>(null);
 
   const track = snapshot.current_track;
   const vid = track?.video_id ?? null;
 
+  useEffect(() => {
+    if (tab !== "recent") return;
+    let active = true;
+    setRecentLoading(true);
+    api
+      .getLocalHistory(60)
+      .then((res) => {
+        if (active) setRecent(res);
+      })
+      .catch(() => {
+        if (active) setRecent([]);
+      })
+      .finally(() => {
+        if (active) setRecentLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [tab, vid]);
   useEffect(() => {
     if (tab !== "related" || !vid) return;
     let active = true;
@@ -362,10 +398,11 @@ export const RightDrawer = memo(function RightDrawer({
     <aside className="w-80 xl:w-96 shrink-0 bg-surface-0 border-l border-white/[0.06] flex flex-col overflow-hidden">
       {/* Header tabs */}
       <div className="h-11 px-3 border-b border-white/[0.06] flex items-center justify-between gap-2 shrink-0">
-        <div role="tablist" aria-label="Player panel" className="flex items-center gap-1">
+        <div role="tablist" aria-label="Player panel" className="flex items-center gap-0.5 overflow-x-auto">
           {(
             [
               ["queue", "Up Next", ListMusic],
+              ["recent", "Recent", History],
               ["lyrics", "Lyrics", Mic2],
               ["related", "Related", Sparkles],
             ] as const
@@ -375,7 +412,7 @@ export const RightDrawer = memo(function RightDrawer({
               role="tab"
               aria-selected={tab === id}
               onClick={() => onChangeTab(id)}
-              className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium transition-colors ${
+              className={`flex items-center gap-1 px-2 py-1.5 rounded-md text-xs font-medium transition-colors shrink-0 ${
                 tab === id
                   ? "bg-surface-3 text-white"
                   : "text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.04]"
@@ -439,6 +476,61 @@ export const RightDrawer = memo(function RightDrawer({
                     onRemove={onRemoveQueueItem}
                   />
                 ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {tab === "recent" && (
+          <div className="space-y-2">
+            {recentLoading && recent.length === 0 ? (
+              <div className="flex items-center justify-center py-12 text-zinc-400 gap-2 text-xs">
+                <Loader2 className="w-4 h-4 animate-spin" />
+                <span>Loading history...</span>
+              </div>
+            ) : recent.length === 0 ? (
+              <div className="text-center py-12 text-xs text-zinc-500">
+                Songs you play will appear here.
+              </div>
+            ) : (
+              <div className="space-y-1">
+                {recent.map((entry, idx) => {
+                  const isCurrent = entry.track.video_id === vid;
+                  return (
+                    <button
+                      key={`${entry.track.video_id}-${entry.played_at}-${idx}`}
+                      type="button"
+                      onClick={() => onPlayTrack(entry.track)}
+                      className={`group w-full flex items-center gap-2.5 p-1.5 rounded-lg text-left transition-colors ${
+                        isCurrent
+                          ? "bg-accent/15 border border-accent/30"
+                          : "hover:bg-white/[0.04] border border-transparent"
+                      }`}
+                    >
+                      <div className="relative w-9 h-9 rounded overflow-hidden shrink-0 bg-surface-2">
+                        <Artwork src={thumb(entry.track.thumbnail_url, 96)} className="w-full h-full" />
+                        <span className="absolute inset-0 bg-black/50 opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity">
+                          <Play className="w-3.5 h-3.5 text-white" fill="currentColor" />
+                        </span>
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <div
+                          className={`text-[0.8rem] font-medium truncate ${
+                            isCurrent ? "text-accent" : "text-zinc-100"
+                          }`}
+                        >
+                          {entry.track.title}
+                        </div>
+                        <div className="text-[0.72rem] text-zinc-400 truncate">
+                          {formatArtists(entry.track)}
+                        </div>
+                      </div>
+                      <span className="text-[0.68rem] tabular-nums text-zinc-500 shrink-0 pr-1">
+                        {formatRelativeTime(entry.played_at)}
+                      </span>
+                    </button>
+                  );
+                })}
               </div>
             )}
           </div>

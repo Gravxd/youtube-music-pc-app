@@ -68,8 +68,17 @@ pub enum DaemonCommand {
         video_id: String,
         status: LikeStatus,
     },
+    SetPlaybackSpeed {
+        speed: f32,
+    },
+    SetSleepTimer {
+        minutes: Option<u32>,
+        #[serde(default)]
+        end_of_track: bool,
+    },
     ReloadConfig,
     ReloadAuth,
+    ReloadScrobblers,
     PrewarmTracks {
         video_ids: Vec<String>,
     },

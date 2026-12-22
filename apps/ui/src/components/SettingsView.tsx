@@ -6,17 +6,21 @@ import {
   Crown,
   Database,
   Download,
+  ExternalLink,
   Keyboard,
   Loader2,
   LogIn,
   LogOut,
   Plug,
+  Radio,
   RefreshCw,
   RotateCcw,
   ShieldCheck,
   SlidersHorizontal,
+  Sparkles,
   Star,
   Trash2,
+  Unlink,
   User,
   Volume2,
   type LucideIcon,
@@ -28,6 +32,7 @@ import type {
   AudioDeviceInfo,
   AudioQuality,
   HotkeyConfig,
+  ScrobblerStatus,
   UpdateState,
 } from "../types";
 import { formatBytes } from "../types";
@@ -41,7 +46,7 @@ const SLIDER_DELAY = 150;
 
 const TABS: { id: SettingsTab; label: string; icon: LucideIcon }[] = [
   { id: "general", label: "General", icon: SlidersHorizontal },
-  { id: "audio", label: "Audio", icon: Volume2 },
+  { id: "audio", label: "Audio & Playback", icon: Volume2 },
   { id: "integrations", label: "Integrations", icon: Plug },
   { id: "account", label: "Account & Security", icon: ShieldCheck },
 ];
@@ -284,6 +289,37 @@ function Section({ title, children }: { title: string; children: React.ReactNode
   );
 }
 
+function CollapsibleSection({
+  title,
+  subtitle,
+  children,
+}: {
+  title: string;
+  subtitle: string;
+  children: React.ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
+  return (
+    <section className="ytm-surface rounded-xl overflow-hidden">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        aria-expanded={open}
+        className="w-full flex items-center justify-between gap-4 px-4 py-3.5 text-left hover:bg-white/[0.03] transition-colors"
+      >
+        <div>
+          <div className="text-xs font-semibold text-zinc-200">{title}</div>
+          <div className="mt-0.5 text-xs text-zinc-500">{subtitle}</div>
+        </div>
+        <ChevronDown
+          className={`w-4 h-4 text-zinc-400 shrink-0 transition-transform ${open ? "rotate-180" : ""}`}
+        />
+      </button>
+      {open && <div className="border-t border-white/[0.06] divide-y divide-white/[0.06]">{children}</div>}
+    </section>
+  );
+}
+
 function Row({
   title,
   description,
@@ -424,6 +460,7 @@ function GeneralTab({
   onCheckUpdates,
   onInstallUpdate,
   onOpenChangelog,
+  onRerunWizard,
   onStarGitHub,
 }: {
   config: AppConfig;
@@ -433,6 +470,7 @@ function GeneralTab({
   onCheckUpdates: () => void;
   onInstallUpdate: () => void;
   onOpenChangelog: () => void;
+  onRerunWizard: () => void;
   onStarGitHub: () => void;
 }) {
   const accent = config.accent_color.toLowerCase();
@@ -467,12 +505,18 @@ function GeneralTab({
 
   return (
     <>
-      <Section title="Startup">
+      <Section title="Startup & Session">
         <ToggleRow
           title="Launch on Windows startup"
           description="Starts the YTM Desktop background player when you sign in to Windows."
           checked={config.launch_on_startup}
           onChange={(launch_on_startup) => update({ launch_on_startup })}
+        />
+        <ToggleRow
+          title="Resume last session"
+          description="Restores your queue, current song, and playback position paused when you reopen the app."
+          checked={config.resume_last_session ?? true}
+          onChange={(resume_last_session) => update({ resume_last_session })}
         />
       </Section>
 
@@ -512,9 +556,21 @@ function GeneralTab({
             </label>
           </div>
         </Row>
+        <ToggleRow
+          title="Dynamic album-art tinting"
+          description="Subtly blends ambient glows with the dominant color of the current song's artwork."
+          checked={config.dynamic_accent}
+          onChange={(dynamic_accent) => update({ dynamic_accent })}
+        />
       </Section>
 
-      <Section title="Accessibility">
+      <Section title="Notifications & Accessibility">
+        <ToggleRow
+          title="Now-Playing desktop notifications"
+          description="Shows a quiet Windows toast notification when a new song starts playing."
+          checked={config.now_playing_notifications ?? false}
+          onChange={(now_playing_notifications) => update({ now_playing_notifications })}
+        />
         <ToggleRow
           title="Reduced motion"
           description="Turns off animations and transitions."
@@ -529,7 +585,16 @@ function GeneralTab({
         />
       </Section>
 
-      <Section title="Updates & About">
+      <Section title="Setup & Updates">
+        <Row
+          title="First-run setup wizard"
+          description="Walk through account sign-in, speakers, crossfade, and extras again."
+        >
+          <button type="button" onClick={onRerunWizard} className={btnSecondary}>
+            <Sparkles className="w-3.5 h-3.5 text-accent" />
+            Re-run Setup Wizard
+          </button>
+        </Row>
         <ToggleRow
           title="Automatically check for updates"
           description="Quietly checks GitHub Releases on startup and in the background. Fails silently when offline."
@@ -595,11 +660,7 @@ function GeneralTab({
                   Downloading {updateState.percent}%
                 </button>
               ) : manualCheckPhase === "checking" || updateState.state === "checking" ? (
-                <button
-                  type="button"
-                  disabled
-                  className={btnSecondary}
-                >
+                <button type="button" disabled className={btnSecondary}>
                   <Loader2 className="w-3.5 h-3.5 animate-spin text-accent" />
                   Checking...
                 </button>
@@ -613,11 +674,7 @@ function GeneralTab({
                   Up to Date
                 </button>
               ) : (
-                <button
-                  type="button"
-                  onClick={handleCheckClick}
-                  className={btnSecondary}
-                >
+                <button type="button" onClick={handleCheckClick} className={btnSecondary}>
                   <RefreshCw className="w-3.5 h-3.5 text-zinc-400" />
                   {updateState.state === "error" ? "Retry Update" : "Check for Updates"}
                 </button>
@@ -649,6 +706,7 @@ function AudioTab({
   onNotify: (msg: string) => void;
 }) {
   const { data: ytdlp, error, setData } = useLoader(() => api.getYtdlpStatus(), []);
+  const cache = useLoader(() => api.getCacheStats(), []);
 
   const install = async () => {
     try {
@@ -660,6 +718,16 @@ function AudioTab({
     }
   };
 
+  const clearCache = async () => {
+    try {
+      await api.clearCache();
+      cache.reload();
+      onNotify("Cache cleared");
+    } catch (err) {
+      onNotify(`Couldn't clear cache: ${String(err)}`);
+    }
+  };
+
   const describeYtdlp = () => {
     if (error) return `Couldn't check status: ${error}`;
     if (!ytdlp) return "Checking...";
@@ -667,16 +735,31 @@ function AudioTab({
     return `Version ${ytdlp.version ?? "unknown"}${ytdlp.path ? ` • ${ytdlp.path}` : ""}`;
   };
 
+  const describeCache = () => {
+    if (cache.error) return `Couldn't read cache: ${cache.error}`;
+    if (!cache.data) return "Calculating...";
+    const { db_bytes, artwork_bytes, data_dir } = cache.data;
+    return (
+      <>
+        Database {formatBytes(db_bytes)} • Audio &amp; Artwork {formatBytes(artwork_bytes)}
+        <span className="block text-zinc-500">{data_dir}</span>
+      </>
+    );
+  };
+
+  const crossfade = config.crossfade_secs ?? 0;
+  const speed = config.playback_speed ?? 1.0;
+
   return (
     <>
       <Section title="Output">
-        <Row title="Output device" description="Audio plays through WASAPI on the selected device.">
+        <Row title="Output device" description="Audio plays through Windows WASAPI on the selected device.">
           <OutputDeviceSelect
             value={config.output_device}
             onChange={(output_device) => update({ output_device })}
           />
         </Row>
-        <Row title="Audio quality" description="Applies from the next track.">
+        <Row title="Audio quality" description="Applies starting from the next track.">
           <div role="radiogroup" aria-label="Audio quality" className="flex p-0.5 rounded-lg bg-surface-0">
             {AUDIO_QUALITIES.map(({ value, label }) => (
               <button
@@ -695,23 +778,44 @@ function AudioTab({
         </Row>
       </Section>
 
-      <Section title="Playback">
+      <Section title="Playback Feel">
         <ToggleRow
           title="Loudness normalization"
           description="Evens out volume differences between tracks."
           checked={config.loudness_normalization}
           onChange={(loudness_normalization) => update({ loudness_normalization })}
         />
-        <Row title="Target loudness" description="Lower values leave more headroom.">
+        <Row title="Target loudness" description="Lower values leave more dynamic headroom.">
           <LoudnessSlider
             value={config.target_loudness_lufs}
             disabled={!config.loudness_normalization}
             onChange={(target_loudness_lufs) => update({ target_loudness_lufs }, SLIDER_DELAY)}
           />
         </Row>
+        <Row
+          title="Crossfade"
+          description="Smoothly blends tracks together during automatic transitions (0s = crisp gapless)."
+        >
+          <div className="flex items-center gap-3">
+            <input
+              type="range"
+              min={0}
+              max={12}
+              step={1}
+              value={crossfade}
+              onChange={(e) => update({ crossfade_secs: Number(e.target.value) }, SLIDER_DELAY)}
+              aria-label="Crossfade duration"
+              aria-valuetext={crossfade === 0 ? "Off" : `${crossfade} seconds`}
+              className="ytm-slider w-40"
+            />
+            <span className="w-12 text-right text-xs tabular-nums text-zinc-300">
+              {crossfade === 0 ? "Off" : `${crossfade}s`}
+            </span>
+          </div>
+        </Row>
         <ToggleRow
           title="Gapless playback"
-          description="Prepares the next track early so albums flow without pauses."
+          description="Stages the next song early so albums flow without pauses."
           checked={config.gapless_playback}
           onChange={(gapless_playback) => update({ gapless_playback })}
         />
@@ -721,9 +825,29 @@ function AudioTab({
           checked={config.autoplay_radio}
           onChange={(autoplay_radio) => update({ autoplay_radio })}
         />
+        <Row title="Playback speed" description="Also adjustable anytime from the player bar.">
+          <div className="flex items-center gap-3">
+            <input
+              type="range"
+              min={0.5}
+              max={2.0}
+              step={0.05}
+              value={speed}
+              onChange={(e) => update({ playback_speed: Number(e.target.value) }, SLIDER_DELAY)}
+              aria-label="Playback speed"
+              className="ytm-slider w-40"
+            />
+            <span className="w-12 text-right text-xs tabular-nums text-zinc-300">
+              {speed.toFixed(2).replace(/\.00$/, "")}x
+            </span>
+          </div>
+        </Row>
       </Section>
 
-      <Section title="Stream resolver">
+      <CollapsibleSection
+        title="Advanced Audio & Cache"
+        subtitle="yt-dlp fallback resolver and local audio/artwork disk cache"
+      >
         <ToggleRow
           title="Use yt-dlp for playback"
           description="Recommended for reliable high-speed streaming and caching; falls back to the built-in resolver if unavailable."
@@ -735,8 +859,282 @@ function AudioTab({
             {ytdlp?.installed ? "Update yt-dlp" : "Install yt-dlp"}
           </ActionButton>
         </Row>
-      </Section>
+        <Row title="Local cache" description={describeCache()}>
+          <ActionButton icon={Trash2} onClick={clearCache}>
+            Clear cache
+          </ActionButton>
+        </Row>
+      </CollapsibleSection>
     </>
+  );
+}
+
+function ScrobblersSection({
+  config,
+  update,
+  onNotify,
+}: {
+  config: AppConfig;
+  update: UpdateConfig;
+  onNotify: (msg: string) => void;
+}) {
+  const [status, setStatus] = useState<ScrobblerStatus | null>(null);
+  const [lbToken, setLbToken] = useState("");
+  const [lbBusy, setLbBusy] = useState(false);
+
+  const [lfmKey, setLfmKey] = useState("");
+  const [lfmSecret, setLfmSecret] = useState("");
+  const [lfmPendingToken, setLfmPendingToken] = useState<string | null>(null);
+  const [lfmManualSk, setLfmManualSk] = useState("");
+  const [showLfmManual, setShowLfmManual] = useState(false);
+  const [lfmBusy, setLfmBusy] = useState(false);
+
+  useEffect(() => {
+    api.getScrobblerStatus().then(setStatus).catch(() => {});
+  }, []);
+
+  const connectLb = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!lbToken.trim() || lbBusy) return;
+    setLbBusy(true);
+    try {
+      const next = await api.connectListenBrainz(lbToken.trim());
+      setStatus(next);
+      setLbToken("");
+      update({ scrobble_listenbrainz_enabled: true });
+      onNotify(`Connected ListenBrainz as ${next.listenbrainz_username ?? "user"}`);
+    } catch (err) {
+      onNotify(String(err));
+    } finally {
+      setLbBusy(false);
+    }
+  };
+
+  const disconnectLb = async () => {
+    setLbBusy(true);
+    try {
+      const next = await api.disconnectListenBrainz();
+      setStatus(next);
+      update({ scrobble_listenbrainz_enabled: false });
+      onNotify("Disconnected ListenBrainz");
+    } finally {
+      setLbBusy(false);
+    }
+  };
+
+  const startLfm = async () => {
+    if (!lfmKey.trim() || !lfmSecret.trim() || lfmBusy) return;
+    setLfmBusy(true);
+    try {
+      const token = await api.startLastfmAuth(lfmKey.trim(), lfmSecret.trim());
+      setLfmPendingToken(token);
+      onNotify("Approve YTM Desktop in your browser, then click Finish Connecting");
+    } catch (err) {
+      onNotify(String(err));
+    } finally {
+      setLfmBusy(false);
+    }
+  };
+
+  const completeLfm = async () => {
+    if (!lfmPendingToken || lfmBusy) return;
+    setLfmBusy(true);
+    try {
+      const next = await api.completeLastfmAuth(lfmPendingToken);
+      setStatus(next);
+      setLfmPendingToken(null);
+      setLfmKey("");
+      setLfmSecret("");
+      update({ scrobble_lastfm_enabled: true });
+      onNotify(`Connected Last.fm as ${next.lastfm_username ?? "user"}`);
+    } catch (err) {
+      onNotify(String(err));
+    } finally {
+      setLfmBusy(false);
+    }
+  };
+
+  const saveManualLfm = async () => {
+    if (!lfmKey.trim() || !lfmSecret.trim() || !lfmManualSk.trim() || lfmBusy) return;
+    setLfmBusy(true);
+    try {
+      const next = await api.saveLastfmSession(lfmKey.trim(), lfmSecret.trim(), lfmManualSk.trim());
+      setStatus(next);
+      setLfmKey("");
+      setLfmSecret("");
+      setLfmManualSk("");
+      setShowLfmManual(false);
+      update({ scrobble_lastfm_enabled: true });
+      onNotify("Saved Last.fm session (DPAPI encrypted)");
+    } catch (err) {
+      onNotify(String(err));
+    } finally {
+      setLfmBusy(false);
+    }
+  };
+
+  const disconnectLfm = async () => {
+    setLfmBusy(true);
+    try {
+      const next = await api.disconnectLastfm();
+      setStatus(next);
+      setLfmPendingToken(null);
+      update({ scrobble_lastfm_enabled: false });
+      onNotify("Disconnected Last.fm");
+    } finally {
+      setLfmBusy(false);
+    }
+  };
+
+  return (
+    <Section title="Scrobbling (Last.fm & ListenBrainz)">
+      {/* ListenBrainz */}
+      <div className="px-4 py-3.5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-2 flex-wrap">
+              <Radio className="w-3.5 h-3.5 text-amber-400" />
+              <span className="text-xs font-semibold text-zinc-100">ListenBrainz</span>
+              <StatusBadge ok={Boolean(status?.listenbrainz_connected)}>
+                {status?.listenbrainz_connected
+                  ? `Connected${status.listenbrainz_username ? ` (${status.listenbrainz_username})` : ""}`
+                  : "Not connected"}
+              </StatusBadge>
+            </div>
+            <p className="mt-0.5 text-xs text-zinc-400">
+              Open-source scrobbling. Your user token is encrypted locally using Windows DPAPI.
+            </p>
+          </div>
+          {status?.listenbrainz_connected && (
+            <div className="flex items-center gap-3">
+              <Toggle
+                label="Enable ListenBrainz scrobbling"
+                checked={config.scrobble_listenbrainz_enabled ?? false}
+                onChange={(scrobble_listenbrainz_enabled) => update({ scrobble_listenbrainz_enabled })}
+              />
+              <button type="button" onClick={disconnectLb} disabled={lbBusy} className={btnSecondary}>
+                <Unlink className="w-3.5 h-3.5" />
+                Disconnect
+              </button>
+            </div>
+          )}
+        </div>
+
+        {!status?.listenbrainz_connected && (
+          <form onSubmit={connectLb} className="flex flex-wrap items-center gap-2 pt-0.5">
+            <input
+              type="password"
+              value={lbToken}
+              onChange={(e) => setLbToken(e.target.value)}
+              placeholder="Paste your ListenBrainz user token..."
+              className={`${inputClass} flex-1 min-w-[220px]`}
+              autoComplete="off"
+            />
+            <button type="submit" disabled={!lbToken.trim() || lbBusy} className={btnPrimary}>
+              {lbBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+              Connect &amp; Verify
+            </button>
+          </form>
+        )}
+      </div>
+
+      {/* Last.fm */}
+      <div className="px-4 py-3.5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-2 flex-wrap">
+              <Radio className="w-3.5 h-3.5 text-rose-400" />
+              <span className="text-xs font-semibold text-zinc-100">Last.fm</span>
+              <StatusBadge ok={Boolean(status?.lastfm_connected)}>
+                {status?.lastfm_connected
+                  ? `Connected${status.lastfm_username ? ` (${status.lastfm_username})` : ""}`
+                  : "Not connected"}
+              </StatusBadge>
+            </div>
+            <p className="mt-0.5 text-xs text-zinc-400">
+              Scrobbles tracks after 50% (or 4 min). API keys and session token are encrypted with Windows DPAPI.
+            </p>
+          </div>
+          {status?.lastfm_connected && (
+            <div className="flex items-center gap-3">
+              <Toggle
+                label="Enable Last.fm scrobbling"
+                checked={config.scrobble_lastfm_enabled ?? false}
+                onChange={(scrobble_lastfm_enabled) => update({ scrobble_lastfm_enabled })}
+              />
+              <button type="button" onClick={disconnectLfm} disabled={lfmBusy} className={btnSecondary}>
+                <Unlink className="w-3.5 h-3.5" />
+                Disconnect
+              </button>
+            </div>
+          )}
+        </div>
+
+        {!status?.lastfm_connected && (
+          <div className="space-y-2.5 pt-0.5">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <input
+                type="password"
+                value={lfmKey}
+                onChange={(e) => setLfmKey(e.target.value)}
+                placeholder="Last.fm API Key"
+                className={inputClass}
+                autoComplete="off"
+              />
+              <input
+                type="password"
+                value={lfmSecret}
+                onChange={(e) => setLfmSecret(e.target.value)}
+                placeholder="Last.fm Shared Secret"
+                className={inputClass}
+                autoComplete="off"
+              />
+            </div>
+
+            {showLfmManual && (
+              <input
+                type="password"
+                value={lfmManualSk}
+                onChange={(e) => setLfmManualSk(e.target.value)}
+                placeholder="Existing Last.fm Session Key"
+                className={inputClass}
+                autoComplete="off"
+              />
+            )}
+
+            <div className="flex flex-wrap items-center gap-2">
+              {!lfmPendingToken ? (
+                <button
+                  type="button"
+                  disabled={!lfmKey.trim() || !lfmSecret.trim() || lfmBusy}
+                  onClick={showLfmManual ? saveManualLfm : startLfm}
+                  className={btnPrimary}
+                >
+                  {lfmBusy ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <ExternalLink className="w-3.5 h-3.5" />
+                  )}
+                  {showLfmManual ? "Save Session" : "Authorize on Last.fm"}
+                </button>
+              ) : (
+                <button type="button" disabled={lfmBusy} onClick={completeLfm} className={btnPrimary}>
+                  {lfmBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  Finish Connecting
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setShowLfmManual((v) => !v)}
+                className="text-xs text-zinc-400 hover:text-zinc-200 px-2 py-1 transition-colors"
+              >
+                {showLfmManual ? "Use browser auth instead" : "Have a session key?"}
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+    </Section>
   );
 }
 
@@ -749,7 +1147,6 @@ function IntegrationsTab({
   update: UpdateConfig;
   onNotify: (msg: string) => void;
 }) {
-  const cache = useLoader(() => api.getCacheStats(), []);
   const { hotkeys } = config;
 
   const setHotkey = (action: HotkeyAction, binding: string) => {
@@ -766,16 +1163,6 @@ function IntegrationsTab({
     update({ hotkeys: { ...defaults, enabled: hotkeys.enabled } });
   };
 
-  const clearCache = async () => {
-    try {
-      await api.clearCache();
-      cache.reload();
-      onNotify("Cache cleared");
-    } catch (err) {
-      onNotify(`Couldn't clear cache: ${String(err)}`);
-    }
-  };
-
   const restartDaemon = async () => {
     try {
       await api.restartDaemon();
@@ -783,18 +1170,6 @@ function IntegrationsTab({
     } catch (err) {
       onNotify(`Couldn't restart daemon: ${String(err)}`);
     }
-  };
-
-  const describeCache = () => {
-    if (cache.error) return `Couldn't read cache: ${cache.error}`;
-    if (!cache.data) return "Calculating...";
-    const { db_bytes, artwork_bytes, data_dir } = cache.data;
-    return (
-      <>
-        Database {formatBytes(db_bytes)} • Audio &amp; artwork cache {formatBytes(artwork_bytes)}
-        <span className="block text-zinc-400">{data_dir}</span>
-      </>
-    );
   };
 
   return (
@@ -839,10 +1214,12 @@ function IntegrationsTab({
         />
       </Section>
 
-      <Section title="Global hotkeys">
+      <ScrobblersSection config={config} update={update} onNotify={onNotify} />
+
+      <Section title="Global Hotkeys">
         <ToggleRow
           title="Enable global hotkeys"
-          description="Control playback from any app. Select a binding and press new keys, or Backspace to clear it."
+          description="Control playback from any app. Click a binding and press new keys, or Backspace to clear it."
           checked={hotkeys.enabled}
           onChange={(enabled) => update({ hotkeys: { ...hotkeys, enabled } })}
         />
@@ -864,18 +1241,16 @@ function IntegrationsTab({
         </Row>
       </Section>
 
-      <Section title="Maintenance">
-        <Row title="Local cache" description={describeCache()}>
-          <ActionButton icon={Trash2} onClick={clearCache}>
-            Clear cache
-          </ActionButton>
-        </Row>
-        <Row title="Background daemon" description="Restarting stops playback for a moment.">
+      <CollapsibleSection
+        title="Advanced Maintenance"
+        subtitle="Background audio engine diagnostics and restart"
+      >
+        <Row title="Background audio daemon" description="Restarting stops playback briefly while the engine reloads.">
           <ActionButton icon={RotateCcw} onClick={restartDaemon}>
             Restart daemon
           </ActionButton>
         </Row>
-      </Section>
+      </CollapsibleSection>
     </>
   );
 }
@@ -890,7 +1265,6 @@ function AccountTab({
   onSignOut: () => void;
 }) {
   const { data: vault, error } = useLoader(() => api.getVaultStatus(), [account.signed_in]);
-  const [showTechnical, setShowTechnical] = useState(false);
 
   return (
     <>
@@ -911,7 +1285,7 @@ function AccountTab({
             </div>
             <p className="mt-0.5 text-xs text-zinc-400 truncate">
               {account.signed_in
-                ? account.handle ?? "Connected to YouTube Music"
+                ? "Connected to YouTube Music"
                 : "Sign in to sync your library, likes and playlists."}
             </p>
           </div>
@@ -929,80 +1303,73 @@ function AccountTab({
         </div>
         <Row
           title="Privacy & local encryption"
-          description="Your sign-in stays on this PC and is encrypted with your Windows account. Signing out clears all stored credentials."
+          description="Your sign-in and scrobbler tokens stay on this PC and are encrypted with your Windows account."
         >
           <StatusBadge ok={vault ? vault.dpapi_encrypted : true}>Protected</StatusBadge>
         </Row>
       </Section>
 
-      <section className="ytm-surface rounded-xl overflow-hidden">
-        <button
-          type="button"
-          onClick={() => setShowTechnical((v) => !v)}
-          aria-expanded={showTechnical}
-          className="w-full flex items-center justify-between gap-4 px-4 py-3.5 text-left hover:bg-white/[0.03] transition-colors"
-        >
-          <div>
-            <div className="text-xs font-semibold text-zinc-200">Advanced &amp; Technical Security Info</div>
-            <div className="mt-0.5 text-xs text-zinc-500">
-              Vault path, isolation status, and local API diagnostics
-            </div>
-          </div>
-          <ChevronDown
-            className={`w-4 h-4 text-zinc-400 shrink-0 transition-transform ${showTechnical ? "rotate-180" : ""}`}
-          />
-        </button>
-
-        {showTechnical && (
-          <div className="border-t border-white/[0.06] divide-y divide-white/[0.06]">
-            {vault ? (
-              <>
-                <Row
-                  title="Windows DPAPI vault"
-                  description={
-                    <>
-                      Session cookies encrypted with your Windows user profile.
-                      <span className="block text-zinc-500 mt-0.5 break-all">{vault.vault_path}</span>
-                    </>
-                  }
-                >
-                  <StatusBadge ok={vault.dpapi_encrypted}>
-                    {!vault.dpapi_encrypted
-                      ? "Not encrypted"
-                      : vault.vault_exists
-                        ? "Encryption active"
-                        : "Ready, no session stored"}
-                  </StatusBadge>
-                </Row>
-                <Row
-                  title="Isolated sign-in profile"
-                  description="Google sign-in and background cookie rotation run in an isolated WebView2 profile separate from the main UI."
-                >
-                  <StatusBadge ok>Isolated</StatusBadge>
-                </Row>
-                <Row
-                  title="Browser request blocking"
-                  description="The local API validates Host headers and rejects any request with an Origin header so websites can't control YTM Desktop."
-                >
-                  <StatusBadge ok={vault.origin_header_blocked}>
-                    {vault.origin_header_blocked ? "Blocked" : "Off"}
-                  </StatusBadge>
-                </Row>
-                <Row title="Loopback endpoint" description="Only reachable from this PC with a private token.">
-                  <code className="text-xs text-zinc-300">{vault.ipc_endpoint}</code>
-                </Row>
-              </>
-            ) : (
-              <Row
-                title="Vault status"
-                description={error ? `Couldn't read vault status: ${error}` : "Checking..."}
-              >
-                <Database className="w-4 h-4 text-zinc-500" />
-              </Row>
-            )}
-          </div>
+      <CollapsibleSection
+        title="Advanced & Technical Security Info"
+        subtitle="DPAPI vault paths, isolation status, and local API protections"
+      >
+        {vault ? (
+          <>
+            <Row
+              title="Google session DPAPI vault"
+              description={
+                <>
+                  Session cookies encrypted with your Windows user profile.
+                  <span className="block text-zinc-500 mt-0.5 break-all">{vault.vault_path}</span>
+                </>
+              }
+            >
+              <StatusBadge ok={vault.dpapi_encrypted}>
+                {!vault.dpapi_encrypted
+                  ? "Not encrypted"
+                  : vault.vault_exists
+                    ? "Encryption active"
+                    : "Ready, no session stored"}
+              </StatusBadge>
+            </Row>
+            <Row
+              title="Scrobbler DPAPI vault"
+              description={
+                <>
+                  Last.fm &amp; ListenBrainz tokens encrypted separately via Windows DPAPI.
+                  <span className="block text-zinc-500 mt-0.5 break-all">{vault.scrobbler_vault_path}</span>
+                </>
+              }
+            >
+              <StatusBadge ok={vault.dpapi_encrypted}>DPAPI</StatusBadge>
+            </Row>
+            <Row
+              title="Isolated sign-in profile"
+              description="Google sign-in and background cookie rotation run in an isolated WebView2 profile separate from the main UI."
+            >
+              <StatusBadge ok>Isolated</StatusBadge>
+            </Row>
+            <Row
+              title="Browser request blocking"
+              description="The local API validates Host headers and rejects any request with an Origin header so websites can't control YTM Desktop."
+            >
+              <StatusBadge ok={vault.origin_header_blocked}>
+                {vault.origin_header_blocked ? "Blocked" : "Off"}
+              </StatusBadge>
+            </Row>
+            <Row title="Loopback endpoint" description="Only reachable from this PC with a private token.">
+              <code className="text-xs text-zinc-300">{vault.ipc_endpoint}</code>
+            </Row>
+          </>
+        ) : (
+          <Row
+            title="Vault status"
+            description={error ? `Couldn't read vault status: ${error}` : "Checking..."}
+          >
+            <Database className="w-4 h-4 text-zinc-500" />
+          </Row>
         )}
-      </section>
+      </CollapsibleSection>
     </>
   );
 }
@@ -1020,6 +1387,7 @@ export function SettingsView({
   onCheckUpdates,
   onInstallUpdate,
   onOpenChangelog,
+  onRerunWizard,
   onStarGitHub,
   onNotify,
 }: {
@@ -1035,6 +1403,7 @@ export function SettingsView({
   onCheckUpdates: () => void;
   onInstallUpdate: () => void;
   onOpenChangelog: () => void;
+  onRerunWizard: () => void;
   onStarGitHub: () => void;
   onNotify: (msg: string) => void;
 }) {
@@ -1072,6 +1441,7 @@ export function SettingsView({
           onCheckUpdates={onCheckUpdates}
           onInstallUpdate={onInstallUpdate}
           onOpenChangelog={onOpenChangelog}
+          onRerunWizard={onRerunWizard}
           onStarGitHub={onStarGitHub}
         />
       )}

@@ -6,6 +6,7 @@ export interface PlaybackPosition {
   durationSecs: number;
   isPlaying: boolean;
   isBuffering: boolean;
+  playbackSpeed: number;
   updatedAt: number;
 }
 
@@ -14,6 +15,7 @@ let state: PlaybackPosition = {
   durationSecs: 0,
   isPlaying: false,
   isBuffering: false,
+  playbackSpeed: 1,
   updatedAt: performance.now(),
 };
 
@@ -30,6 +32,7 @@ export const positionStore = {
       durationSecs: snap.duration_secs,
       isPlaying: snap.is_playing,
       isBuffering: snap.is_buffering,
+      playbackSpeed: snap.playback_speed || 1,
       updatedAt: performance.now(),
     };
     emit();
@@ -41,9 +44,18 @@ export const positionStore = {
       durationSecs: tick.duration_secs,
       isPlaying: tick.is_playing,
       isBuffering: tick.is_buffering,
+      playbackSpeed: tick.playback_speed || state.playbackSpeed || 1,
       updatedAt: performance.now(),
     };
     emit();
+  },
+
+  /** Interpolated current playback position in seconds, accounting for playback speed. */
+  getInterpolatedSecs(): number {
+    if (!state.isPlaying) return state.positionSecs;
+    const elapsed = Math.max(0, (performance.now() - state.updatedAt) / 1000) * (state.playbackSpeed || 1);
+    const next = state.positionSecs + elapsed;
+    return state.durationSecs > 0 ? Math.min(state.durationSecs, next) : next;
   },
 
   getSnapshot(): PlaybackPosition {

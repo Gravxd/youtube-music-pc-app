@@ -174,7 +174,7 @@ async fn save_and_broadcast_session(
 
     info!(
         "Encrypted and saved Google auth session ({} cookies) via Windows DPAPI",
-        session.cookies.len(),
+        session.cookies.len()
     );
 
     if let Ok(db) = ytmusic_core::db::AppDb::open() {

@@ -4,8 +4,10 @@ mod audio;
 mod discord_rpc;
 mod hotkeys;
 mod ipc_server;
+mod notify;
 mod player;
 mod resolver;
+mod scrobbler;
 mod smtc;
 mod tray;
 
@@ -13,7 +15,7 @@ use crate::player::PlayerController;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 use tracing::{error, info};
 use ytmusic_core::config::AppConfig;
 use ytmusic_core::ipc::{DAEMON_IPC_HOST, DAEMON_IPC_PORT};
@@ -130,7 +132,9 @@ async fn async_main() {
 
     let shutdown_flag = Arc::new(AtomicBool::new(false));
     let (shutdown_tx, mut shutdown_rx) = mpsc::unbounded_channel();
-    let (controller, mut audio_events) = PlayerController::new(config, shutdown_tx);
+    let scrobbler_reload = Arc::new(Notify::new());
+    let (controller, mut audio_events) =
+        PlayerController::new(config, shutdown_tx, scrobbler_reload.clone());
 
     // Background OS integrations
     let rt = tokio::runtime::Handle::current();
@@ -138,6 +142,8 @@ async fn async_main() {
     smtc::spawn_smtc(controller.clone(), rt.clone(), shutdown_flag.clone());
     hotkeys::spawn_hotkeys(controller.clone(), rt.clone(), shutdown_flag.clone());
     discord_rpc::spawn_discord_rpc(controller.clone(), shutdown_flag.clone());
+    scrobbler::spawn_scrobbler(controller.clone(), scrobbler_reload);
+    notify::spawn_notifications(controller.clone());
 
     // Audio event dispatcher
     let ctrl_audio = controller.clone();
@@ -147,18 +153,13 @@ async fn async_main() {
         }
     });
 
-    // Lightweight 250ms position ticker + periodic 10s playback session checkpoint while playing
+    // Periodic progress, sleep timer, gapless staging, and session checkpoint ticker (250ms)
     let ctrl_tick = controller.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_millis(250));
-        let mut ticks: u32 = 0;
         loop {
             interval.tick().await;
-            ctrl_tick.broadcast_position_tick();
-            ticks = ticks.wrapping_add(1);
-            if ticks.is_multiple_of(40) && ctrl_tick.is_playing() {
-                ctrl_tick.schedule_playback_persist();
-            }
+            ctrl_tick.tick().await;
         }
     });
 

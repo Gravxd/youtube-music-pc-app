@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { api } from "./api";
 import { compareVersions } from "./changelog";
@@ -15,21 +15,26 @@ import type {
   UpdateState,
 } from "./types";
 import { TitleBar } from "./components/TitleBar";
+import { TabBar } from "./components/TabBar";
 import { Sidebar } from "./components/Sidebar";
 import { PlayerBar } from "./components/PlayerBar";
-import { RightDrawer } from "./components/RightDrawer";
+import { RightDrawer, type DrawerTab } from "./components/RightDrawer";
 import { TrackContextMenu } from "./components/TrackContextMenu";
 import { CommandPalette } from "./components/CommandPalette";
-import { HomeView } from "./components/HomeView";
+import { HomeView, NewTabContext } from "./components/HomeView";
 import { ExploreView } from "./components/ExploreView";
 import { SearchView } from "./components/SearchView";
 import { CreatePlaylistModal, LibraryView } from "./components/LibraryView";
 import { PlaylistView } from "./components/PlaylistView";
 import { ArtistView } from "./components/ArtistView";
+import { StatsView } from "./components/StatsView";
 import { EqModal } from "./components/EqModal";
 import { ChangelogModal } from "./components/ChangelogModal";
 import { SettingsView } from "./components/SettingsView";
 import { PluginsView } from "./components/PluginsView";
+import { SetupWizard } from "./components/SetupWizard";
+import { NowPlayingOverlay } from "./components/NowPlayingOverlay";
+import { extractDominantRgb } from "./utils/colorExtract";
 
 const EMPTY_SNAPSHOT: PlayerSnapshot = {
   daemon_running: false,
@@ -53,6 +58,10 @@ const EMPTY_SNAPSHOT: PlayerSnapshot = {
   last_error: null,
   error_seq: 0,
   queue_notice: null,
+  playback_speed: 1.0,
+  sleep_timer_ends_at: null,
+  sleep_timer_end_of_track: false,
+  crossfade_secs: 0,
   revision: 0,
 };
 
@@ -68,27 +77,89 @@ const EMPTY_ACCOUNT: AccountInfo = {
 interface NavEntry {
   route: Route;
   scrollTop: number;
+  title?: string;
+}
+
+interface TabState {
+  id: string;
+  stack: NavEntry[];
+  index: number;
 }
 
 function sameRoute(a: Route, b: Route): boolean {
   return JSON.stringify(a) === JSON.stringify(b);
 }
 
-export default function App() {
-  const [nav, setNav] = useState<{ stack: NavEntry[]; index: number; pendingScroll: number | null }>({
-    stack: [{ route: { name: "home" }, scrollTop: 0 }],
+function defaultTitleForRoute(route: Route, playlists: PlaylistSummary[]): string {
+  switch (route.name) {
+    case "home":
+      return route.moodTitle ? `Home · ${route.moodTitle}` : "Home";
+    case "explore":
+      return "Explore";
+    case "search":
+      return route.query ? `Search: ${route.query}` : "Search";
+    case "library":
+      if (route.tab === "history") return "History";
+      if (route.tab === "liked") return "Liked Songs";
+      if (route.tab === "albums") return "Albums";
+      if (route.tab === "artists") return "Artists";
+      return "Library";
+    case "playlist": {
+      if (route.browseId === "VLLM") return "Liked Music";
+      const match = playlists.find(
+        (p) => p.browse_id === route.browseId || p.id === route.browseId
+      );
+      return match?.title ?? "Playlist";
+    }
+    case "artist":
+      return "Artist";
+    case "stats":
+      return "Recap & Stats";
+    case "plugins":
+      return "Plugins";
+    case "settings":
+      return "Settings";
+  }
+}
+
+let tabSeq = 1;
+function makeTab(route: Route, title?: string): TabState {
+  return {
+    id: `tab-${tabSeq++}`,
+    stack: [{ route, scrollTop: 0, title }],
     index: 0,
-    pendingScroll: null,
-  });
-  const route = nav.stack[nav.index]?.route ?? { name: "home" };
+  };
+}
+
+function parseHexRgb(hexStr: string): string {
+  const hex = (hexStr || "#ff0033").replace("#", "");
+  if (/^[0-9a-fA-F]{6}$/.test(hex)) {
+    const r = parseInt(hex.slice(0, 2), 16);
+    const g = parseInt(hex.slice(2, 4), 16);
+    const b = parseInt(hex.slice(4, 6), 16);
+    return `${r} ${g} ${b}`;
+  }
+  return "255 0 51";
+}
+
+export default function App() {
+  const [tabs, setTabs] = useState<TabState[]>(() => [makeTab({ name: "home" })]);
+  const [activeTabId, setActiveTabId] = useState<string>(() => "tab-1");
   const mainRef = useRef<HTMLElement>(null);
+
+  const activeTab = useMemo(
+    () => tabs.find((t) => t.id === activeTabId) ?? tabs[0],
+    [tabs, activeTabId]
+  );
+  const route = activeTab.stack[activeTab.index]?.route ?? { name: "home" };
 
   const [snapshot, setSnapshot] = useState<PlayerSnapshot>(EMPTY_SNAPSHOT);
   const [config, setConfig] = useState<AppConfig | null>(null);
+  const [showWizard, setShowWizard] = useState(false);
   const [account, setAccount] = useState<AccountInfo>(EMPTY_ACCOUNT);
   const [accountLoaded, setAccountLoaded] = useState(false);
   const [playlists, setPlaylists] = useState<PlaylistSummary[]>([]);
-  const [appVersion, setAppVersion] = useState("0.1.0");
+  const [appVersion, setAppVersion] = useState("0.2.0");
   const [previousVersion, setPreviousVersion] = useState<string | null>(null);
   const [changelogOpen, setChangelogOpen] = useState(false);
   const [githubUrl, setGithubUrl] = useState("https://github.com/Gravxd/youtube-music-pc-app");
@@ -100,10 +171,11 @@ export default function App() {
       return false;
     }
   });
-  const [drawerTab, setDrawerTab] = useState<"queue" | "lyrics" | "related" | null>("queue");
+  const [drawerTab, setDrawerTab] = useState<DrawerTab | null>("queue");
   const [showEq, setShowEq] = useState(false);
   const [showPalette, setShowPalette] = useState(false);
   const [creatingPlaylist, setCreatingPlaylist] = useState(false);
+  const [nowPlayingOpen, setNowPlayingOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [likeOverrides, setLikeOverrides] = useState<Record<string, LikeStatus>>({});
   const [removedTrackEvent, setRemovedTrackEvent] = useState<{
@@ -117,6 +189,8 @@ export default function App() {
     track: Track;
     playlistId?: string;
   } | null>(null);
+
+  const artworkRgbCacheRef = useRef<Map<string, [number, number, number]>>(new Map());
 
   const notify = useCallback((msg: string) => {
     setToast(msg);
@@ -144,60 +218,157 @@ export default function App() {
     return () => clearTimeout(t);
   }, [toast]);
 
-  // Restore saved scroll position after route switches / back-forward navigation
-  useEffect(() => {
-    if (nav.pendingScroll === null) return;
-    const target = nav.pendingScroll;
-    let attempts = 0;
-    let rafId = 0;
-    const tryRestore = () => {
-      const el = mainRef.current;
-      if (!el) return;
-      el.scrollTop = target;
-      attempts += 1;
-      if (target > 0 && el.scrollTop < target - 20 && attempts < 18) {
-        rafId = requestAnimationFrame(tryRestore);
-      }
-    };
-    rafId = requestAnimationFrame(tryRestore);
-    return () => cancelAnimationFrame(rafId);
-  }, [nav.index, nav.pendingScroll]);
+  const navigate = useCallback(
+    (next: Route) => {
+      const curScroll = mainRef.current?.scrollTop ?? 0;
+      setTabs((prev) =>
+        prev.map((tab) => {
+          if (tab.id !== activeTabId) return tab;
+          const current = tab.stack[tab.index];
+          if (current && sameRoute(current.route, next)) return tab;
+          const updatedStack = tab.stack.slice(0, tab.index + 1);
+          if (updatedStack[tab.index]) {
+            updatedStack[tab.index] = {
+              ...updatedStack[tab.index],
+              scrollTop: curScroll,
+            };
+          }
+          updatedStack.push({ route: next, scrollTop: 0 });
+          return { ...tab, stack: updatedStack, index: updatedStack.length - 1 };
+        })
+      );
+      requestAnimationFrame(() => {
+        if (mainRef.current) mainRef.current.scrollTop = 0;
+      });
+    },
+    [activeTabId]
+  );
 
-  const navigate = useCallback((next: Route) => {
-    const curScroll = mainRef.current?.scrollTop ?? 0;
-    setNav((prev) => {
-      const current = prev.stack[prev.index];
-      if (current && sameRoute(current.route, next)) return prev;
-      const updatedStack = prev.stack.slice(0, prev.index + 1);
-      if (updatedStack[prev.index]) {
-        updatedStack[prev.index] = { ...updatedStack[prev.index], scrollTop: curScroll };
-      }
-      updatedStack.push({ route: next, scrollTop: 0 });
-      return { stack: updatedStack, index: updatedStack.length - 1, pendingScroll: 0 };
-    });
-  }, []);
+  const openInNewTab = useCallback(
+    (next: Route, title?: string) => {
+      const curScroll = mainRef.current?.scrollTop ?? 0;
+      const created = makeTab(next, title);
+      setTabs((prev) => [
+        ...prev.map((tab) => {
+          if (tab.id !== activeTabId) return tab;
+          const stack = [...tab.stack];
+          if (stack[tab.index]) {
+            stack[tab.index] = { ...stack[tab.index], scrollTop: curScroll };
+          }
+          return { ...tab, stack };
+        }),
+        created,
+      ]);
+      setActiveTabId(created.id);
+      requestAnimationFrame(() => {
+        if (mainRef.current) mainRef.current.scrollTop = 0;
+      });
+    },
+    [activeTabId]
+  );
+
+  const selectTab = useCallback(
+    (targetId: string) => {
+      if (targetId === activeTabId) return;
+      const curScroll = mainRef.current?.scrollTop ?? 0;
+      let targetScroll = 0;
+      setTabs((prev) =>
+        prev.map((tab) => {
+          if (tab.id === activeTabId) {
+            const stack = [...tab.stack];
+            if (stack[tab.index]) {
+              stack[tab.index] = { ...stack[tab.index], scrollTop: curScroll };
+            }
+            return { ...tab, stack };
+          }
+          if (tab.id === targetId) {
+            targetScroll = tab.stack[tab.index]?.scrollTop ?? 0;
+          }
+          return tab;
+        })
+      );
+      setActiveTabId(targetId);
+      requestAnimationFrame(() => {
+        if (mainRef.current) mainRef.current.scrollTop = targetScroll;
+      });
+    },
+    [activeTabId]
+  );
+
+  const closeTab = useCallback(
+    (targetId: string) => {
+      setTabs((prev) => {
+        if (prev.length <= 1) {
+          const reset = makeTab({ name: "home" });
+          setActiveTabId(reset.id);
+          return [reset];
+        }
+        const idx = prev.findIndex((t) => t.id === targetId);
+        if (idx < 0) return prev;
+        const remaining = prev.filter((t) => t.id !== targetId);
+        if (targetId === activeTabId) {
+          const nextTab = remaining[Math.min(idx, remaining.length - 1)];
+          setActiveTabId(nextTab.id);
+          const scrollTop = nextTab.stack[nextTab.index]?.scrollTop ?? 0;
+          requestAnimationFrame(() => {
+            if (mainRef.current) mainRef.current.scrollTop = scrollTop;
+          });
+        }
+        return remaining;
+      });
+    },
+    [activeTabId]
+  );
+
+  const updateActiveTabTitle = useCallback(
+    (title: string) => {
+      setTabs((prev) =>
+        prev.map((tab) => {
+          if (tab.id !== activeTabId) return tab;
+          const cur = tab.stack[tab.index];
+          if (!cur || cur.title === title) return tab;
+          const stack = [...tab.stack];
+          stack[tab.index] = { ...cur, title };
+          return { ...tab, stack };
+        })
+      );
+    },
+    [activeTabId]
+  );
 
   const goBack = useCallback(() => {
     const curScroll = mainRef.current?.scrollTop ?? 0;
-    setNav((prev) => {
-      if (prev.index <= 0) return prev;
-      const stack = [...prev.stack];
-      stack[prev.index] = { ...stack[prev.index], scrollTop: curScroll };
-      const nextIdx = prev.index - 1;
-      return { stack, index: nextIdx, pendingScroll: stack[nextIdx]?.scrollTop ?? 0 };
-    });
-  }, []);
+    setTabs((prev) =>
+      prev.map((tab) => {
+        if (tab.id !== activeTabId || tab.index <= 0) return tab;
+        const stack = [...tab.stack];
+        stack[tab.index] = { ...stack[tab.index], scrollTop: curScroll };
+        const nextIdx = tab.index - 1;
+        const targetScroll = stack[nextIdx]?.scrollTop ?? 0;
+        requestAnimationFrame(() => {
+          if (mainRef.current) mainRef.current.scrollTop = targetScroll;
+        });
+        return { ...tab, stack, index: nextIdx };
+      })
+    );
+  }, [activeTabId]);
 
   const goForward = useCallback(() => {
     const curScroll = mainRef.current?.scrollTop ?? 0;
-    setNav((prev) => {
-      if (prev.index >= prev.stack.length - 1) return prev;
-      const stack = [...prev.stack];
-      stack[prev.index] = { ...stack[prev.index], scrollTop: curScroll };
-      const nextIdx = prev.index + 1;
-      return { stack, index: nextIdx, pendingScroll: stack[nextIdx]?.scrollTop ?? 0 };
-    });
-  }, []);
+    setTabs((prev) =>
+      prev.map((tab) => {
+        if (tab.id !== activeTabId || tab.index >= tab.stack.length - 1) return tab;
+        const stack = [...tab.stack];
+        stack[tab.index] = { ...stack[tab.index], scrollTop: curScroll };
+        const nextIdx = tab.index + 1;
+        const targetScroll = stack[nextIdx]?.scrollTop ?? 0;
+        requestAnimationFrame(() => {
+          if (mainRef.current) mainRef.current.scrollTop = targetScroll;
+        });
+        return { ...tab, stack, index: nextIdx };
+      })
+    );
+  }, [activeTabId]);
 
   const refreshPlaylists = useCallback(
     async (force = false) => {
@@ -330,20 +501,63 @@ export default function App() {
     if (!config) return;
     const root = document.documentElement;
     root.style.fontSize = `${(18 * (config.ui_scale || 1)).toFixed(2)}px`;
-    const hex = (config.accent_color || "#ff0033").replace("#", "");
-    root.style.setProperty("--ytm-accent", `#${hex}`);
-    if (/^[0-9a-fA-F]{6}$/.test(hex)) {
-      const r = parseInt(hex.slice(0, 2), 16);
-      const g = parseInt(hex.slice(2, 4), 16);
-      const b = parseInt(hex.slice(4, 6), 16);
-      root.style.setProperty("--ytm-accent-rgb", `${r} ${g} ${b}`);
-      root.style.setProperty("--ytm-accent-soft", `rgba(${r}, ${g}, ${b}, 0.14)`);
+    const accentHex = config.accent_color || "#ff0033";
+    const rgb = parseHexRgb(accentHex);
+    root.style.setProperty("--ytm-accent", accentHex);
+    root.style.setProperty("--ytm-accent-rgb", rgb);
+    root.style.setProperty("--ytm-accent-soft", `rgba(${rgb.replace(/ /g, ", ")}, 0.14)`);
+    if (!config.dynamic_accent) {
+      root.style.setProperty("--ytm-ambient-rgb", rgb);
     }
     root.classList.toggle("reduced-motion", !!config.reduced_motion);
     root.classList.toggle("high-contrast", !!config.high_contrast_borders);
   }, [config]);
 
-  // Surface daemon playback errors (using error_seq so repeated identical errors still toast)
+  // Dynamic album-art ambient tinting
+  const currentVideoId = snapshot.current_track?.video_id ?? null;
+  useEffect(() => {
+    if (!config) return;
+    const root = document.documentElement;
+    const fallbackRgb = parseHexRgb(config.accent_color || "#ff0033");
+
+    if (!config.dynamic_accent || !currentVideoId) {
+      root.style.setProperty("--ytm-ambient-rgb", fallbackRgb);
+      return;
+    }
+
+    const cached = artworkRgbCacheRef.current.get(currentVideoId);
+    if (cached) {
+      root.style.setProperty("--ytm-ambient-rgb", `${cached[0]} ${cached[1]} ${cached[2]}`);
+      return;
+    }
+
+    let cancelled = false;
+    api
+      .getCurrentArtworkDataUrl()
+      .then((dataUrl) => (dataUrl ? extractDominantRgb(dataUrl) : null))
+      .then((rgb) => {
+        if (cancelled) return;
+        if (rgb) {
+          if (artworkRgbCacheRef.current.size >= 40) {
+            const oldest = artworkRgbCacheRef.current.keys().next().value;
+            if (oldest) artworkRgbCacheRef.current.delete(oldest);
+          }
+          artworkRgbCacheRef.current.set(currentVideoId, rgb);
+          root.style.setProperty("--ytm-ambient-rgb", `${rgb[0]} ${rgb[1]} ${rgb[2]}`);
+        } else {
+          root.style.setProperty("--ytm-ambient-rgb", fallbackRgb);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) root.style.setProperty("--ytm-ambient-rgb", fallbackRgb);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [config?.dynamic_accent, config?.accent_color, currentVideoId]);
+
+  // Surface daemon playback errors (using error_seq so repeated identical errors still toast) and queue/timer notices
   useEffect(() => {
     if (snapshot.last_error) {
       notify(snapshot.last_error);
@@ -396,6 +610,24 @@ export default function App() {
         toggleSidebar();
         return;
       }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "t") {
+        e.preventDefault();
+        openInNewTab({ name: "home" }, "Home");
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "w") {
+        e.preventDefault();
+        closeTab(activeTabId);
+        return;
+      }
+      if (e.ctrlKey && e.key === "Tab" && tabs.length > 1) {
+        e.preventDefault();
+        const curIdx = tabs.findIndex((t) => t.id === activeTabId);
+        const dir = e.shiftKey ? -1 : 1;
+        const nextIdx = (curIdx + dir + tabs.length) % tabs.length;
+        selectTab(tabs[nextIdx].id);
+        return;
+      }
       if ((e.altKey && e.key === "ArrowLeft") || e.key === "BrowserBack") {
         e.preventDefault();
         goBack();
@@ -404,6 +636,13 @@ export default function App() {
       if ((e.altKey && e.key === "ArrowRight") || e.key === "BrowserForward") {
         e.preventDefault();
         goForward();
+        return;
+      }
+      if (!inInteractive && !e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === "f") {
+        if (snapshot.current_track) {
+          e.preventDefault();
+          setNowPlayingOpen((v) => !v);
+        }
         return;
       }
       if (!inInteractive && e.code === "Space") {
@@ -433,7 +672,18 @@ export default function App() {
       window.removeEventListener("mouseup", onMouseUp);
       window.removeEventListener("auxclick", onAuxClick);
     };
-  }, [applySnapshot, goBack, goForward, toggleSidebar]);
+  }, [
+    applySnapshot,
+    goBack,
+    goForward,
+    toggleSidebar,
+    openInNewTab,
+    closeTab,
+    selectTab,
+    activeTabId,
+    tabs,
+    snapshot.current_track,
+  ]);
 
   const sendCmd = useCallback(
     (cmd: Parameters<typeof api.sendCommand>[0]) =>
@@ -475,6 +725,14 @@ export default function App() {
     [notify]
   );
 
+  const handleCompleteWizard = useCallback(
+    async (saved: AppConfig) => {
+      await handleSaveConfig(saved);
+      setShowWizard(false);
+    },
+    [handleSaveConfig]
+  );
+
   const handleSignIn = useCallback(() => {
     api.startGoogleLogin().catch((e) => notify(String(e)));
   }, [notify]);
@@ -491,6 +749,20 @@ export default function App() {
     },
     []
   );
+
+  const handleDropTrackToPlaylist = useCallback(
+    (playlistId: string, playlistTitle: string, track: Track) => {
+      api
+        .addToPlaylist(playlistId, track.video_id)
+        .then(() => notify(`Added "${track.title}" to ${playlistTitle}`))
+        .catch((e) => notify(`Couldn't add to playlist: ${String(e)}`));
+    },
+    [notify]
+  );
+
+  const handleOpenMiniPlayer = useCallback(() => {
+    api.openMiniPlayer().catch((e) => notify(`Couldn't open Mini-Player: ${String(e)}`));
+  }, [notify]);
 
   const handleInstallUpdate = useCallback(() => {
     api.installUpdate().catch((e) => notify(`Update failed: ${String(e)}`));
@@ -553,296 +825,401 @@ export default function App() {
     [sendCmd]
   );
 
-  const currentVideoId = snapshot.current_track?.video_id ?? null;
+  const tabBarItems = useMemo(
+    () =>
+      tabs.map((t) => {
+        const cur = t.stack[t.index];
+        const r = cur?.route ?? { name: "home" };
+        return {
+          id: t.id,
+          route: r,
+          title: cur?.title ?? defaultTitleForRoute(r, playlists),
+        };
+      }),
+    [tabs, playlists]
+  );
+
+  const inSetupWizard = Boolean(config && (!config.setup_completed || showWizard));
+
+  if (inSetupWizard && config) {
+    return (
+      <div className="h-screen w-screen flex flex-col bg-surface-0 text-zinc-100 overflow-hidden">
+        <TitleBar
+          canGoBack={false}
+          canGoForward={false}
+          sidebarCollapsed={false}
+          onToggleSidebar={() => {}}
+          onBack={() => {}}
+          onForward={() => {}}
+          onNavigate={() => {}}
+          onOpenPalette={() => {}}
+          account={account}
+          onSignIn={handleSignIn}
+          daemonRunning={snapshot.daemon_running}
+        />
+        <SetupWizard
+          initialConfig={config}
+          account={account}
+          onSignIn={handleSignIn}
+          onComplete={handleCompleteWizard}
+          onNotify={notify}
+        />
+        {toast && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="fixed bottom-6 right-5 z-50 px-3.5 py-2 rounded-lg bg-surface-3 border border-white/[0.12] shadow-xl text-xs text-zinc-100 max-w-sm"
+          >
+            {toast}
+          </div>
+        )}
+      </div>
+    );
+  }
 
   return (
-    <div className="h-screen w-screen flex flex-col bg-surface-1 text-zinc-100 overflow-hidden">
-      <TitleBar
-        canGoBack={nav.index > 0}
-        canGoForward={nav.index < nav.stack.length - 1}
-        sidebarCollapsed={sidebarCollapsed}
-        searchQuery={route.name === "search" ? route.query ?? "" : undefined}
-        onToggleSidebar={toggleSidebar}
-        onBack={goBack}
-        onForward={goForward}
-        onNavigate={navigate}
-        onOpenPalette={handleOpenPalette}
-        account={account}
-        onSignIn={handleSignIn}
-        daemonRunning={snapshot.daemon_running}
-      />
-
-      <div className="flex-1 flex min-h-0 overflow-hidden">
-        <Sidebar
-          route={route}
-          playlists={playlists}
-          account={account}
-          appVersion={appVersion}
-          updateState={updateState}
-          collapsed={sidebarCollapsed}
+    <NewTabContext.Provider value={openInNewTab}>
+      <div className="h-screen w-screen flex flex-col bg-surface-1 text-zinc-100 overflow-hidden">
+        <TitleBar
+          canGoBack={activeTab.index > 0}
+          canGoForward={activeTab.index < activeTab.stack.length - 1}
+          sidebarCollapsed={sidebarCollapsed}
+          searchQuery={route.name === "search" ? route.query ?? "" : undefined}
+          onToggleSidebar={toggleSidebar}
+          onBack={goBack}
+          onForward={goForward}
           onNavigate={navigate}
-          onCreatePlaylist={handleCreatePlaylist}
-          onInstallUpdate={handleInstallUpdate}
-          onStarGitHub={handleStarGitHub}
+          onOpenPalette={handleOpenPalette}
+          account={account}
+          onSignIn={handleSignIn}
+          daemonRunning={snapshot.daemon_running}
         />
 
-        <main ref={mainRef} className="flex-1 min-w-0 overflow-y-auto">
-          {route.name === "home" && (
-            <HomeView
-              route={route}
-              account={account}
-              accountLoaded={accountLoaded}
-              currentVideoId={currentVideoId}
-              isPlaying={snapshot.is_playing}
-              onNavigate={navigate}
-              onPlayTrack={handlePlayTrack}
-              onOpenContextMenu={handleOpenContextMenu}
-              onSignIn={handleSignIn}
-            />
-          )}
-          {route.name === "explore" && (
-            <ExploreView
-              currentVideoId={currentVideoId}
-              isPlaying={snapshot.is_playing}
-              onNavigate={navigate}
-              onPlayTrack={handlePlayTrack}
-              onOpenContextMenu={handleOpenContextMenu}
-            />
-          )}
-          {route.name === "search" && (
-            <SearchView
-              initialQuery={route.query}
-              currentVideoId={currentVideoId}
-              isPlaying={snapshot.is_playing}
-              onNavigate={navigate}
-              onPlayTrack={handlePlayTrack}
-              onOpenContextMenu={handleOpenContextMenu}
-            />
-          )}
-          {route.name === "library" && (
-            <LibraryView
-              initialTab={route.tab}
-              account={account}
-              playlists={playlists}
-              currentVideoId={currentVideoId}
-              isPlaying={snapshot.is_playing}
-              likeOverrides={likeOverrides}
-              onLikeChanged={recordLikeOverride}
-              onRefreshPlaylists={() => refreshPlaylists(true)}
-              onNavigate={navigate}
-              onPlayTrack={handlePlayTrack}
-              onOpenContextMenu={handleOpenContextMenu}
-              onSignIn={handleSignIn}
-              onNotify={notify}
-            />
-          )}
-          {route.name === "playlist" && (
-            <PlaylistView
-              browseId={route.browseId}
-              currentVideoId={currentVideoId}
-              isPlaying={snapshot.is_playing}
-              likeOverrides={likeOverrides}
-              onLikeChanged={recordLikeOverride}
-              removedTrackEvent={removedTrackEvent}
-              onNavigate={navigate}
-              onPlayTrack={handlePlayTrack}
-              onOpenContextMenu={handleOpenContextMenu}
-              onNotify={notify}
-              onPlaylistsChanged={() => refreshPlaylists(true)}
-            />
-          )}
-          {route.name === "artist" && (
-            <ArtistView
-              browseId={route.browseId}
-              account={account}
-              currentVideoId={currentVideoId}
-              isPlaying={snapshot.is_playing}
-              onNavigate={navigate}
-              onPlayTrack={handlePlayTrack}
-              onStartRadio={handleStartRadio}
-              onOpenContextMenu={handleOpenContextMenu}
-              onNotify={notify}
-            />
-          )}
-          {route.name === "plugins" && (
-            <PluginsView
-              daemonRunning={snapshot.daemon_running}
-              onNotify={notify}
-            />
-          )}
-          {route.name === "settings" && config && (
-            <SettingsView
-              initialTab={route.tab}
-              config={config}
-              account={account}
-              appVersion={appVersion}
-              updateState={updateState}
-              onTabChange={(tab) => navigate({ name: "settings", tab })}
-              onSaveConfig={handleSaveConfig}
-              onSignIn={handleSignIn}
-              onSignOut={handleSignOut}
-              onCheckUpdates={handleCheckUpdates}
-              onInstallUpdate={handleInstallUpdate}
-              onOpenChangelog={() => {
-                setPreviousVersion(null);
-                setChangelogOpen(true);
-              }}
-              onStarGitHub={handleStarGitHub}
-              onNotify={notify}
-            />
-          )}
-        </main>
+        <TabBar
+          tabs={tabBarItems}
+          activeTabId={activeTab.id}
+          onSelectTab={selectTab}
+          onCloseTab={closeTab}
+          onNewTab={() => openInNewTab({ name: "home" }, "Home")}
+        />
 
-        {drawerTab && (
-          <RightDrawer
-            tab={drawerTab}
+        <div className="flex-1 flex min-h-0 overflow-hidden">
+          <Sidebar
+            route={route}
+            playlists={playlists}
+            account={account}
+            appVersion={appVersion}
+            updateState={updateState}
+            collapsed={sidebarCollapsed}
+            onNavigate={navigate}
+            onOpenInNewTab={openInNewTab}
+            onDropTrackToPlaylist={handleDropTrackToPlaylist}
+            onCreatePlaylist={handleCreatePlaylist}
+            onInstallUpdate={handleInstallUpdate}
+            onStarGitHub={handleStarGitHub}
+          />
+
+          <main ref={mainRef} className="flex-1 min-w-0 overflow-y-auto">
+            {route.name === "home" && (
+              <HomeView
+                route={route}
+                account={account}
+                accountLoaded={accountLoaded}
+                currentVideoId={currentVideoId}
+                isPlaying={snapshot.is_playing}
+                onNavigate={navigate}
+                onPlayTrack={handlePlayTrack}
+                onOpenContextMenu={handleOpenContextMenu}
+                onSignIn={handleSignIn}
+              />
+            )}
+            {route.name === "explore" && (
+              <ExploreView
+                currentVideoId={currentVideoId}
+                isPlaying={snapshot.is_playing}
+                onNavigate={navigate}
+                onPlayTrack={handlePlayTrack}
+                onOpenContextMenu={handleOpenContextMenu}
+              />
+            )}
+            {route.name === "search" && (
+              <SearchView
+                initialQuery={route.query}
+                currentVideoId={currentVideoId}
+                isPlaying={snapshot.is_playing}
+                onNavigate={navigate}
+                onPlayTrack={handlePlayTrack}
+                onOpenContextMenu={handleOpenContextMenu}
+              />
+            )}
+            {route.name === "library" && (
+              <LibraryView
+                initialTab={route.tab}
+                account={account}
+                playlists={playlists}
+                currentVideoId={currentVideoId}
+                isPlaying={snapshot.is_playing}
+                likeOverrides={likeOverrides}
+                onLikeChanged={recordLikeOverride}
+                onRefreshPlaylists={() => refreshPlaylists(true)}
+                onNavigate={navigate}
+                onPlayTrack={handlePlayTrack}
+                onOpenContextMenu={handleOpenContextMenu}
+                onSignIn={handleSignIn}
+                onNotify={notify}
+              />
+            )}
+            {route.name === "playlist" && (
+              <PlaylistView
+                browseId={route.browseId}
+                currentVideoId={currentVideoId}
+                isPlaying={snapshot.is_playing}
+                likeOverrides={likeOverrides}
+                onLikeChanged={recordLikeOverride}
+                removedTrackEvent={removedTrackEvent}
+                onNavigate={navigate}
+                onPlayTrack={handlePlayTrack}
+                onOpenContextMenu={handleOpenContextMenu}
+                onNotify={notify}
+                onPlaylistsChanged={() => refreshPlaylists(true)}
+                onTitleResolved={updateActiveTabTitle}
+              />
+            )}
+            {route.name === "artist" && (
+              <ArtistView
+                browseId={route.browseId}
+                account={account}
+                currentVideoId={currentVideoId}
+                isPlaying={snapshot.is_playing}
+                onNavigate={navigate}
+                onPlayTrack={handlePlayTrack}
+                onStartRadio={handleStartRadio}
+                onOpenContextMenu={handleOpenContextMenu}
+                onNotify={notify}
+                onTitleResolved={updateActiveTabTitle}
+              />
+            )}
+            {route.name === "stats" && (
+              <StatsView
+                currentVideoId={currentVideoId}
+                onNavigate={navigate}
+                onPlayTrack={handlePlayTrack}
+              />
+            )}
+            {route.name === "plugins" && (
+              <PluginsView
+                daemonRunning={snapshot.daemon_running}
+                onNotify={notify}
+              />
+            )}
+            {route.name === "settings" && config && (
+              <SettingsView
+                initialTab={route.tab}
+                config={config}
+                account={account}
+                appVersion={appVersion}
+                updateState={updateState}
+                onTabChange={(tab) => navigate({ name: "settings", tab })}
+                onSaveConfig={handleSaveConfig}
+                onSignIn={handleSignIn}
+                onSignOut={handleSignOut}
+                onCheckUpdates={handleCheckUpdates}
+                onInstallUpdate={handleInstallUpdate}
+                onOpenChangelog={() => {
+                  setPreviousVersion(null);
+                  setChangelogOpen(true);
+                }}
+                onRerunWizard={() => setShowWizard(true)}
+                onStarGitHub={handleStarGitHub}
+                onNotify={notify}
+              />
+            )}
+          </main>
+
+          {drawerTab && (
+            <RightDrawer
+              tab={drawerTab}
+              snapshot={snapshot}
+              onChangeTab={setDrawerTab}
+              onClose={handleCloseDrawer}
+              onPlayQueueIndex={handlePlayQueueIndex}
+              onRemoveQueueItem={handleRemoveQueueItem}
+              onMoveQueueItem={handleMoveQueueItem}
+              onClearQueue={handleClearQueue}
+              onToggleAutoplay={handleToggleAutoplay}
+              onPlayTrack={handlePlayTrack}
+              onSeek={handleSeek}
+              onNavigate={navigate}
+            />
+          )}
+        </div>
+
+        <PlayerBar
+          snapshot={snapshot}
+          likeOverride={currentVideoId ? likeOverrides[currentVideoId] : undefined}
+          drawerTab={drawerTab}
+          eqEnabled={!!config?.eq.enabled}
+          onToggleDrawer={handleToggleDrawer}
+          onOpenEq={handleOpenEq}
+          onOpenMiniPlayer={handleOpenMiniPlayer}
+          onOpenNowPlaying={() => setNowPlayingOpen(true)}
+          onTogglePlay={handleTogglePlay}
+          onNext={handleNext}
+          onPrev={handlePrev}
+          onSeek={handleSeek}
+          onVolume={handleVolume}
+          onToggleMute={handleToggleMute}
+          onToggleShuffle={handleToggleShuffle}
+          onCycleRepeat={handleCycleRepeat}
+          onToggleLike={handleToggleLike}
+          onDislike={handleDislike}
+          onSetSpeed={(speed) => sendCmd({ type: "set_playback_speed", speed })}
+          onSetSleepTimer={(minutes, endOfTrack) =>
+            sendCmd({
+              type: "set_sleep_timer",
+              minutes,
+              end_of_track: Boolean(endOfTrack),
+            })
+          }
+          onNavigate={navigate}
+        />
+
+        {nowPlayingOpen && (
+          <NowPlayingOverlay
             snapshot={snapshot}
-            onChangeTab={setDrawerTab}
-            onClose={handleCloseDrawer}
-            onPlayQueueIndex={handlePlayQueueIndex}
-            onRemoveQueueItem={handleRemoveQueueItem}
-            onMoveQueueItem={handleMoveQueueItem}
-            onClearQueue={handleClearQueue}
-            onToggleAutoplay={handleToggleAutoplay}
-            onPlayTrack={handlePlayTrack}
+            onClose={() => setNowPlayingOpen(false)}
+            onTogglePlay={handleTogglePlay}
+            onNext={handleNext}
+            onPrev={handlePrev}
             onSeek={handleSeek}
+            onVolume={handleVolume}
+            onToggleMute={handleToggleMute}
+            onToggleShuffle={handleToggleShuffle}
+            onCycleRepeat={handleCycleRepeat}
+            onToggleLike={handleToggleLike}
+            onDislike={handleDislike}
             onNavigate={navigate}
           />
         )}
-      </div>
 
-      <PlayerBar
-        snapshot={snapshot}
-        likeOverride={currentVideoId ? likeOverrides[currentVideoId] : undefined}
-        drawerTab={drawerTab}
-        eqEnabled={!!config?.eq.enabled}
-        onToggleDrawer={handleToggleDrawer}
-        onOpenEq={handleOpenEq}
-        onTogglePlay={handleTogglePlay}
-        onNext={handleNext}
-        onPrev={handlePrev}
-        onSeek={handleSeek}
-        onVolume={handleVolume}
-        onToggleMute={handleToggleMute}
-        onToggleShuffle={handleToggleShuffle}
-        onCycleRepeat={handleCycleRepeat}
-        onToggleLike={handleToggleLike}
-        onDislike={handleDislike}
-        onNavigate={navigate}
-      />
+        {showEq && config && (
+          <EqModal
+            config={config}
+            onClose={() => setShowEq(false)}
+            onSaveConfig={handleSaveConfig}
+          />
+        )}
 
-      {showEq && config && (
-        <EqModal
-          config={config}
-          onClose={() => setShowEq(false)}
-          onSaveConfig={handleSaveConfig}
+        {creatingPlaylist && (
+          <CreatePlaylistModal
+            onClose={() => setCreatingPlaylist(false)}
+            onCreated={(title) => {
+              setCreatingPlaylist(false);
+              notify(`Created "${title}"`);
+              void refreshPlaylists(true);
+            }}
+          />
+        )}
+
+        <ChangelogModal
+          open={changelogOpen}
+          currentVersion={appVersion}
+          previousVersion={previousVersion}
+          onStarGitHub={handleStarGitHub}
+          onClose={() => setChangelogOpen(false)}
         />
-      )}
 
-      {creatingPlaylist && (
-        <CreatePlaylistModal
-          onClose={() => setCreatingPlaylist(false)}
-          onCreated={(title) => {
-            setCreatingPlaylist(false);
-            notify(`Created "${title}"`);
-            void refreshPlaylists(true);
-          }}
-        />
-      )}
+        {showPalette && (
+          <CommandPalette
+            playlists={playlists}
+            onClose={() => setShowPalette(false)}
+            onNavigate={navigate}
+            onOpenEq={handleOpenEq}
+            onOpenMiniPlayer={handleOpenMiniPlayer}
+            onOpenNowPlaying={() => {
+              if (snapshot.current_track) setNowPlayingOpen(true);
+            }}
+            onNewTab={() => openInNewTab({ name: "home" }, "Home")}
+            onTogglePlay={handleTogglePlay}
+            onNext={handleNext}
+          />
+        )}
 
-      <ChangelogModal
-        open={changelogOpen}
-        currentVersion={appVersion}
-        previousVersion={previousVersion}
-        onStarGitHub={handleStarGitHub}
-        onClose={() => setChangelogOpen(false)}
-      />
-
-      {showPalette && (
-        <CommandPalette
-          playlists={playlists}
-          onClose={() => setShowPalette(false)}
-          onNavigate={navigate}
-          onOpenEq={handleOpenEq}
-          onTogglePlay={handleTogglePlay}
-          onNext={handleNext}
-        />
-      )}
-
-      {ctxMenu && (
-        <TrackContextMenu
-          x={ctxMenu.x}
-          y={ctxMenu.y}
-          track={ctxMenu.track}
-          likeStatus={likeOverrides[ctxMenu.track.video_id]}
-          playlistId={ctxMenu.playlistId}
-          playlists={playlists}
-          onClose={() => setCtxMenu(null)}
-          onPlayNow={(t) => handlePlayTrack(t)}
-          onPlayNext={(t) =>
-            void sendCmd({ type: "add_to_queue", track: t, play_next: true })
-          }
-          onAddToQueue={(t) =>
-            void sendCmd({ type: "add_to_queue", track: t, play_next: false })
-          }
-          onStartRadio={handleStartRadio}
-          onToggleLike={(t) => {
-            const curStatus = likeOverrides[t.video_id] ?? t.like_status;
-            const next: LikeStatus = curStatus === "liked" ? "indifferent" : "liked";
-            recordLikeOverride(t.video_id, next);
-            api
-              .setLikeStatus(t.video_id, next)
-              .then(() =>
-                notify(next === "liked" ? "Added to Liked Songs" : "Removed like")
-              )
-              .catch((e) => {
-                recordLikeOverride(t.video_id, curStatus);
-                notify(String(e));
-              });
-          }}
-          onAddToPlaylist={(pid, vid) => {
-            api
-              .addToPlaylist(pid, vid)
-              .then(() => notify("Added to playlist"))
-              .catch((e) => notify(String(e)));
-          }}
-          onRemoveFromPlaylist={(pid, vid, setVid) => {
-            api
-              .removeFromPlaylist(pid, vid, setVid)
-              .then(() => {
-                setRemovedTrackEvent((prev) => ({
-                  playlistId: pid,
-                  setVideoId: setVid,
-                  seq: (prev?.seq ?? 0) + 1,
-                }));
-                notify("Removed from playlist");
-              })
-              .catch((e) => notify(String(e)));
-          }}
-          onNavigate={navigate}
-          onCopyLink={(vid) => {
-            const url = `https://music.youtube.com/watch?v=${vid}`;
-            if (navigator.clipboard?.writeText) {
-              navigator.clipboard
-                .writeText(url)
-                .then(() => notify("Copied YouTube Music link"))
-                .catch(() => notify("Could not copy link to clipboard"));
-            } else {
-              notify("Clipboard unavailable");
+        {ctxMenu && (
+          <TrackContextMenu
+            x={ctxMenu.x}
+            y={ctxMenu.y}
+            track={ctxMenu.track}
+            likeStatus={likeOverrides[ctxMenu.track.video_id]}
+            playlistId={ctxMenu.playlistId}
+            playlists={playlists}
+            onClose={() => setCtxMenu(null)}
+            onPlayNow={(t) => handlePlayTrack(t)}
+            onPlayNext={(t) =>
+              void sendCmd({ type: "add_to_queue", track: t, play_next: true })
             }
-          }}
-        />
-      )}
+            onAddToQueue={(t) =>
+              void sendCmd({ type: "add_to_queue", track: t, play_next: false })
+            }
+            onStartRadio={handleStartRadio}
+            onToggleLike={(t) => {
+              const curStatus = likeOverrides[t.video_id] ?? t.like_status;
+              const next: LikeStatus = curStatus === "liked" ? "indifferent" : "liked";
+              recordLikeOverride(t.video_id, next);
+              api
+                .setLikeStatus(t.video_id, next)
+                .then(() =>
+                  notify(next === "liked" ? "Added to Liked Songs" : "Removed like")
+                )
+                .catch((e) => {
+                  recordLikeOverride(t.video_id, curStatus);
+                  notify(String(e));
+                });
+            }}
+            onAddToPlaylist={(pid, vid) => {
+              api
+                .addToPlaylist(pid, vid)
+                .then(() => notify("Added to playlist"))
+                .catch((e) => notify(String(e)));
+            }}
+            onRemoveFromPlaylist={(pid, vid, setVid) => {
+              api
+                .removeFromPlaylist(pid, vid, setVid)
+                .then(() => {
+                  setRemovedTrackEvent((prev) => ({
+                    playlistId: pid,
+                    setVideoId: setVid,
+                    seq: (prev?.seq ?? 0) + 1,
+                  }));
+                  notify("Removed from playlist");
+                })
+                .catch((e) => notify(String(e)));
+            }}
+            onNavigate={navigate}
+            onCopyLink={(vid) => {
+              const url = `https://music.youtube.com/watch?v=${vid}`;
+              if (navigator.clipboard?.writeText) {
+                navigator.clipboard
+                  .writeText(url)
+                  .then(() => notify("Copied YouTube Music link"))
+                  .catch(() => notify("Could not copy link to clipboard"));
+              } else {
+                notify("Clipboard unavailable");
+              }
+            }}
+          />
+        )}
 
-      {toast && (
-        <div
-          role="status"
-          aria-live="polite"
-          className="fixed bottom-24 right-5 z-50 px-3.5 py-2 rounded-lg bg-surface-3 border border-white/[0.12] shadow-xl text-xs text-zinc-100 max-w-sm"
-        >
-          {toast}
-        </div>
-      )}
-    </div>
+        {toast && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="fixed bottom-24 right-5 z-50 px-3.5 py-2 rounded-lg bg-surface-3 border border-white/[0.12] shadow-xl text-xs text-zinc-100 max-w-sm"
+          >
+            {toast}
+          </div>
+        )}
+      </div>
+    </NewTabContext.Provider>
   );
 }

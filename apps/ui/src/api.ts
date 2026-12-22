@@ -6,13 +6,16 @@ import type {
   AudioDeviceInfo,
   CacheStats,
   DaemonCommand,
+  HistoryEntry,
   HomeFeed,
   HomeShelf,
   LikeStatus,
+  ListeningStats,
   LyricsResult,
   PlayerSnapshot,
   PlaylistDetail,
   PlaylistSummary,
+  ScrobblerStatus,
   SearchResults,
   ShelfItem,
   StreamDeckStatus,
@@ -47,6 +50,10 @@ export const api = {
   getLibraryAlbums: () => invoke<ShelfItem[]>("get_library_albums"),
   getLibraryArtists: () => invoke<ShelfItem[]>("get_library_artists"),
   getHistory: () => invoke<Track[]>("get_history"),
+  getLocalHistory: (limit = 60) => invoke<HistoryEntry[]>("get_local_history", { limit }),
+  getListeningStats: (days?: number | null) =>
+    invoke<ListeningStats>("get_listening_stats", { days: days ?? null }),
+  getCurrentArtworkDataUrl: () => invoke<string | null>("get_current_artwork_data_url"),
   getPlaylist: (browseId: string, forceRefresh?: boolean) =>
     invoke<PlaylistDetail>("get_playlist", { browseId, forceRefresh: forceRefresh ?? false }),
   getPlaylistContinuation: (continuation: string, playlistId?: string) =>
@@ -92,8 +99,46 @@ export const api = {
     playlistId: string,
     items: { video_id: string; set_video_id: string }[]
   ) => invoke<number>("remove_many_from_playlist", { playlistId, items }),
+  movePlaylistItem: (
+    playlistId: string,
+    setVideoId: string,
+    successorSetVideoId: string | null
+  ) =>
+    invoke<void>("move_playlist_item", {
+      playlistId,
+      setVideoId,
+      successorSetVideoId,
+    }),
   setArtistSubscription: (channelId: string, subscribe: boolean) =>
     invoke<void>("set_artist_subscription", { channelId, subscribe }),
+
+  // Scrobblers (DPAPI encrypted)
+  getScrobblerStatus: () => invoke<ScrobblerStatus>("get_scrobbler_status"),
+  connectListenBrainz: (token: string) =>
+    invoke<ScrobblerStatus>("connect_listenbrainz", { token }),
+  disconnectListenBrainz: () => invoke<ScrobblerStatus>("disconnect_listenbrainz"),
+  startLastfmAuth: (apiKey: string, apiSecret: string) =>
+    invoke<string>("start_lastfm_auth", { apiKey, apiSecret }),
+  completeLastfmAuth: (token: string) =>
+    invoke<ScrobblerStatus>("complete_lastfm_auth", { token }),
+  saveLastfmSession: (
+    apiKey: string,
+    apiSecret: string,
+    sessionKey: string,
+    username?: string | null
+  ) =>
+    invoke<ScrobblerStatus>("save_lastfm_session", {
+      apiKey,
+      apiSecret,
+      sessionKey,
+      username: username ?? null,
+    }),
+  disconnectLastfm: () => invoke<ScrobblerStatus>("disconnect_lastfm"),
+
+  // Mini-Player window
+  openMiniPlayer: () => invoke<void>("open_mini_player"),
+  closeMiniPlayer: () => invoke<void>("close_mini_player"),
+  restoreMainFromMini: () => invoke<void>("restore_main_from_mini"),
 
   // Settings, Audio, yt-dlp, Cache
   getConfig: () => invoke<AppConfig>("get_config"),

@@ -32,6 +32,7 @@ export function ArtistView({
   onStartRadio,
   onOpenContextMenu,
   onNotify,
+  onTitleResolved,
 }: {
   browseId: string;
   account: AccountInfo;
@@ -42,6 +43,7 @@ export function ArtistView({
   onStartRadio: (track: Track) => void;
   onOpenContextMenu: (e: React.MouseEvent, track: Track) => void;
   onNotify: (msg: string) => void;
+  onTitleResolved?: (title: string) => void;
 }) {
   const { data: artist, error, reload, setData } = useLoader(() => api.getArtist(browseId), [browseId]);
   const [showBio, setShowBio] = useState(false);
@@ -52,6 +54,12 @@ export function ArtistView({
     setShowBio(false);
     setShowAllSongs(false);
   }, [browseId]);
+
+  useEffect(() => {
+    if (artist?.name) {
+      onTitleResolved?.(artist.name);
+    }
+  }, [artist?.name, onTitleResolved]);
 
   if (!artist) {
     return (

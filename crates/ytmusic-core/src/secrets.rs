@@ -349,6 +349,95 @@ pub fn save_auth_session_if_epoch(session: &GoogleAuthSession, expected_epoch: u
     Ok(true)
 }
 
+/// Encrypted Last.fm and ListenBrainz scrobbler credentials (stored exclusively via Windows DPAPI).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ScrobblerCredentials {
+    pub lastfm_api_key: Option<String>,
+    pub lastfm_api_secret: Option<String>,
+    pub lastfm_session_key: Option<String>,
+    pub lastfm_username: Option<String>,
+    pub listenbrainz_token: Option<String>,
+    pub listenbrainz_username: Option<String>,
+}
+
+impl ScrobblerCredentials {
+    pub fn has_lastfm(&self) -> bool {
+        self.lastfm_api_key
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            && self
+                .lastfm_api_secret
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            && self
+                .lastfm_session_key
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+    }
+
+    pub fn has_listenbrainz(&self) -> bool {
+        self.listenbrainz_token
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lastfm_api_key.is_none()
+            && self.lastfm_api_secret.is_none()
+            && self.lastfm_session_key.is_none()
+            && self.listenbrainz_token.is_none()
+    }
+
+    pub fn status(&self) -> crate::models::ScrobblerStatus {
+        crate::models::ScrobblerStatus {
+            lastfm_connected: self.has_lastfm(),
+            lastfm_username: self.lastfm_username.clone(),
+            lastfm_has_keys: self
+                .lastfm_api_key
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+                && self
+                    .lastfm_api_secret
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty()),
+            listenbrainz_connected: self.has_listenbrainz(),
+            listenbrainz_username: self.listenbrainz_username.clone(),
+            dpapi_encrypted: cfg!(windows),
+        }
+    }
+}
+
+pub fn scrobbler_vault_path() -> PathBuf {
+    data_dir().join("scrobblers.dpapi")
+}
+
+pub fn save_scrobbler_credentials(creds: &ScrobblerCredentials) -> Result<()> {
+    let _lock = CrossProcessLock::acquire(VAULT_MUTEX_NAME);
+    let path = scrobbler_vault_path();
+    if creds.is_empty() {
+        return secure_remove_file(&path);
+    }
+    let json = serde_json::to_vec(creds)?;
+    let encrypted = dpapi_protect(&json)?;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(encrypted);
+    atomic_write(&path, encoded.as_bytes())
+}
+
+pub fn load_scrobbler_credentials() -> Result<ScrobblerCredentials> {
+    let _lock = CrossProcessLock::acquire(VAULT_MUTEX_NAME);
+    let path = scrobbler_vault_path();
+    if !path.exists() {
+        return Ok(ScrobblerCredentials::default());
+    }
+    let encoded = std::fs::read_to_string(&path)?;
+    let encrypted = base64::engine::general_purpose::STANDARD
+        .decode(encoded.trim())
+        .map_err(|e| anyhow!("Invalid scrobbler DPAPI vault encoding: {e}"))?;
+    let decrypted = dpapi_unprotect(&encrypted)?;
+    let creds: ScrobblerCredentials = serde_json::from_slice(&decrypted)?;
+    Ok(creds)
+}
+
 /// Merges rotated `Set-Cookie` values into the latest vault on disk under a cross-process lock,
 /// refusing to write if sign-out bumped the epoch.
 pub fn merge_rotated_cookies(

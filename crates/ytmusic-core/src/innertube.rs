@@ -827,6 +827,36 @@ impl InnerTubeClient {
         Ok(removed)
     }
 
+    /// Reorders an item inside a user-owned editable playlist using `ACTION_MOVE_VIDEO_BEFORE`.
+    /// When `successor_set_video_id` is `None`, moves the item to the end of the playlist.
+    pub async fn move_playlist_item(
+        &self,
+        playlist_id: &str,
+        set_video_id: &str,
+        successor_set_video_id: Option<&str>,
+    ) -> Result<()> {
+        if !self.is_authenticated() {
+            return Err(anyhow!("Sign in with your Google account to reorder playlists"));
+        }
+        let pid = playlist_id.strip_prefix("VL").unwrap_or(playlist_id);
+        let mut action = json!({
+            "action": "ACTION_MOVE_VIDEO_BEFORE",
+            "setVideoId": set_video_id
+        });
+        if let Some(succ) = successor_set_video_id.filter(|s| !s.is_empty()) {
+            action["movedSetVideoIdSuccessor"] = json!(succ);
+        }
+        self.post_endpoint(
+            "browse/edit_playlist",
+            json!({
+                "playlistId": pid,
+                "actions": [action]
+            }),
+        )
+        .await?;
+        Ok(())
+    }
+
     pub async fn set_artist_subscription(&self, channel_id: &str, subscribe: bool) -> Result<()> {
         if !self.is_authenticated() {
             return Err(anyhow!("Sign in with your Google account to subscribe to artists"));
