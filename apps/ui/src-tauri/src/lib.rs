@@ -742,9 +742,12 @@ async fn get_playlist(browse_id: String, force_refresh: Option<bool>) -> Result<
         .get_playlist(&browse_id)
         .await
         .map_err(|e| e.to_string())?;
-    if let Ok(db) = AppDb::open() {
-        if let Ok(raw) = serde_json::to_string(&detail) {
-            let _ = db.set_cache_json(&cache_key, &raw);
+    // Never cache an empty playlist — newly created playlists can briefly return empty while YouTube indexes them
+    if !detail.tracks.is_empty() {
+        if let Ok(db) = AppDb::open() {
+            if let Ok(raw) = serde_json::to_string(&detail) {
+                let _ = db.set_cache_json(&cache_key, &raw);
+            }
         }
     }
     Ok(detail)
@@ -1296,6 +1299,7 @@ struct ImportCommitResult {
     browse_id: String,
     added_count: usize,
     skipped_duplicates: usize,
+    thumbnail_url: Option<String>,
 }
 
 #[tauri::command]
@@ -1406,6 +1410,7 @@ async fn commit_import_playlist(
     description: String,
     privacy: String,
     video_ids: Vec<String>,
+    tracks: Option<Vec<Track>>,
     source_kind: Option<String>,
     source_url: Option<String>,
     source_title: Option<String>,
@@ -1426,12 +1431,12 @@ async fn commit_import_playlist(
         }
     }
 
-    let (playlist_id, added_count, skipped_duplicates) = if let Some(existing_pid) =
+    let (playlist_id, added_count, skipped_duplicates) = if let Some(ref existing_pid) =
         target_playlist_id
     {
         let clean_pid = existing_pid
             .strip_prefix("VL")
-            .unwrap_or(&existing_pid)
+            .unwrap_or(existing_pid)
             .to_string();
         let existing_set: std::collections::HashSet<String> = client
             .get_all_playlist_video_ids(&clean_pid)
@@ -1503,11 +1508,65 @@ async fn commit_import_playlist(
         format!("VL{playlist_id}")
     };
 
+    // Wait briefly for YouTube Music to finish indexing the new/updated playlist and pre-cache it
+    // so PlaylistView opens immediately with all tracks instead of a transient empty page.
+    let mut hydrated_detail: Option<PlaylistDetail> = None;
+    if added_count > 0 {
+        for delay_ms in [350u64, 500, 750, 1000] {
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            if let Ok(detail) = client.get_playlist(&browse_id).await {
+                if !detail.tracks.is_empty() {
+                    hydrated_detail = Some(detail);
+                    break;
+                }
+            }
+        }
+    }
+
+    // If YouTube's eventual consistency is still catching up on a brand-new playlist, seed the
+    // local cache from the matched tracks so the UI opens populated right away.
+    if hydrated_detail.is_none() && target_playlist_id.is_none() {
+        if let Some(imported_tracks) = tracks.filter(|t| !t.is_empty()) {
+            let thumb = imported_tracks
+                .iter()
+                .find_map(|t| t.thumbnail_url.clone());
+            let count = imported_tracks.len();
+            hydrated_detail = Some(PlaylistDetail {
+                id: playlist_id.clone(),
+                browse_id: browse_id.clone(),
+                title: title.trim().to_string(),
+                description: (!description.trim().is_empty()).then(|| description.trim().to_string()),
+                author: None,
+                year: None,
+                track_count_text: Some(format!("{count} song{}", if count == 1 { "" } else { "s" })),
+                duration_text: None,
+                thumbnail_url: thumb,
+                is_album: false,
+                is_editable: true,
+                tracks: imported_tracks,
+                continuation: None,
+            });
+        }
+    }
+
+    let thumbnail_url = hydrated_detail
+        .as_ref()
+        .and_then(|d| d.thumbnail_url.clone().or_else(|| d.tracks.first().and_then(|t| t.thumbnail_url.clone())));
+
+    if let Some(ref detail) = hydrated_detail {
+        if let Ok(db) = AppDb::open() {
+            if let Ok(raw) = serde_json::to_string(detail) {
+                let _ = db.set_cache_json(&format!("playlist:{browse_id}"), &raw);
+            }
+        }
+    }
+
     Ok(ImportCommitResult {
         playlist_id,
         browse_id,
         added_count,
         skipped_duplicates,
+        thumbnail_url,
     })
 }
 

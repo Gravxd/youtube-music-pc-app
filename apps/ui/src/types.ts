@@ -365,6 +365,7 @@ export interface ImportCommitResult {
   browse_id: string;
   added_count: number;
   skipped_duplicates: number;
+  thumbnail_url: string | null;
 }
 
 export type UpdateState =

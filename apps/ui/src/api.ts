@@ -136,6 +136,7 @@ export const api = {
     description: string;
     privacy: string;
     videoIds: string[];
+    tracks?: Track[];
     sourceKind?: string | null;
     sourceUrl?: string | null;
     sourceTitle?: string | null;
@@ -148,6 +149,7 @@ export const api = {
       description: args.description,
       privacy: args.privacy,
       videoIds: args.videoIds,
+      tracks: args.tracks ?? null,
       sourceKind: args.sourceKind ?? null,
       sourceUrl: args.sourceUrl ?? null,
       sourceTitle: args.sourceTitle ?? null,

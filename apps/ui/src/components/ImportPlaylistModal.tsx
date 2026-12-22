@@ -17,6 +17,7 @@ import type {
   MatchCandidate,
   MatchedImportTrack,
   PlaylistSummary,
+  Track,
 } from "../types";
 import { formatArtists, formatDuration } from "../types";
 import { Artwork, Modal, btnPrimary, btnSecondary, inputClass, thumb } from "./HomeView";
@@ -35,8 +36,10 @@ interface ImportPlaylistModalProps {
   autoStartSync?: boolean;
   onClose: () => void;
   onCompleted: (res: {
+    playlistId: string;
     browseId: string;
     title: string;
+    thumbnailUrl: string | null;
     addedCount: number;
     skippedDuplicates: number;
     isSync: boolean;
@@ -277,10 +280,16 @@ export function ImportPlaylistModal({
   const handleCommit = async () => {
     if (!external) return;
     const videoIds: string[] = [];
+    const selectedTracks: Track[] = [];
+    const seenIds = new Set<string>();
     matches.forEach((row, idx) => {
       if (!selectedRows.has(idx)) return;
       const cand = getActiveCandidate(row, idx);
-      if (cand) videoIds.push(cand.track.video_id);
+      if (cand && !seenIds.has(cand.track.video_id)) {
+        seenIds.add(cand.track.video_id);
+        videoIds.push(cand.track.video_id);
+        selectedTracks.push(cand.track);
+      }
     });
 
     const isSync = destMode === "existing" && Boolean(targetPlaylistId);
@@ -310,6 +319,7 @@ export function ImportPlaylistModal({
               : "Imported via YTM Desktop",
         privacy,
         videoIds,
+        tracks: selectedTracks,
         sourceKind: external.source_kind,
         sourceUrl: external.source_url,
         sourceTitle: external.title,
@@ -318,8 +328,10 @@ export function ImportPlaylistModal({
       });
 
       onCompleted({
+        playlistId: result.playlist_id,
         browseId: result.browse_id,
         title: targetName,
+        thumbnailUrl: result.thumbnail_url ?? selectedTracks[0]?.thumbnail_url ?? null,
         addedCount: result.added_count,
         skippedDuplicates: result.skipped_duplicates,
         isSync,

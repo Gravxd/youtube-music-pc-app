@@ -1184,7 +1184,15 @@ export default function App() {
             initialUrl={importModal.sourceUrl}
             autoStartSync={importModal.autoStartSync}
             onClose={() => setImportModal(null)}
-            onCompleted={({ browseId, title, addedCount, skippedDuplicates, isSync }) => {
+            onCompleted={({
+              playlistId,
+              browseId,
+              title,
+              thumbnailUrl,
+              addedCount,
+              skippedDuplicates,
+              isSync,
+            }) => {
               setImportModal(null);
               const msg = isSync
                 ? addedCount > 0
@@ -1192,8 +1200,58 @@ export default function App() {
                   : `"${title}" is already up to date`
                 : `Imported "${title}" (${addedCount} track${addedCount === 1 ? "" : "s"})`;
               notify(msg);
+
+              // Show the newly created playlist in the sidebar immediately without waiting on YouTube indexing
+              if (!isSync) {
+                const optimistic: PlaylistSummary = {
+                  id: playlistId,
+                  browse_id: browseId,
+                  title,
+                  subtitle: `${addedCount} song${addedCount === 1 ? "" : "s"}`,
+                  track_count: `${addedCount} song${addedCount === 1 ? "" : "s"}`,
+                  thumbnail_url: thumbnailUrl,
+                  is_editable: true,
+                };
+                setPlaylists((prev) => {
+                  if (prev.some((p) => p.id === playlistId || p.browse_id === browseId)) {
+                    return prev;
+                  }
+                  const likedIdx = prev.findIndex((p) => p.id === "LM" || p.browse_id === "VLLM");
+                  if (likedIdx >= 0) {
+                    const next = [...prev];
+                    next.splice(likedIdx + 1, 0, optimistic);
+                    return next;
+                  }
+                  return [optimistic, ...prev];
+                });
+                // Re-sync official sidebar list once YouTube finishes indexing the new playlist
+                window.setTimeout(() => {
+                  api
+                    .getLibraryPlaylists(true)
+                    .then((fresh) => {
+                      setPlaylists((prev) => {
+                        if (fresh.some((p) => p.id === playlistId || p.browse_id === browseId)) {
+                          return fresh;
+                        }
+                        const kept = prev.find(
+                          (p) => p.id === playlistId || p.browse_id === browseId
+                        );
+                        if (!kept) return fresh;
+                        const likedIdx = fresh.findIndex(
+                          (p) => p.id === "LM" || p.browse_id === "VLLM"
+                        );
+                        const next = [...fresh];
+                        next.splice(likedIdx >= 0 ? likedIdx + 1 : 0, 0, kept);
+                        return next;
+                      });
+                    })
+                    .catch(() => {});
+                }, 2500);
+              } else {
+                void refreshPlaylists(true);
+              }
+
               setPlaylistRefreshSeq((s) => s + 1);
-              void refreshPlaylists(true);
               navigate({ name: "playlist", browseId });
             }}
             onNotify={notify}
