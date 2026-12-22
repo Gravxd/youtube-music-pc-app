@@ -242,8 +242,14 @@ fn verify_file_against_expected(path: &Path, expected_sha: &str) -> Result<()> {
     let meta = std::fs::metadata(path)?;
     let len = meta.len();
     let modified = meta.modified().ok();
+    // Avoid trusting mtime+size cache on recently written files ("racy-clean" within 2s on NTFS timer ticks)
+    let safe_to_cache = modified.is_some_and(|m| {
+        SystemTime::now()
+            .duration_since(m)
+            .is_ok_and(|age| age >= Duration::from_secs(2))
+    });
 
-    {
+    if safe_to_cache {
         let cache = verified_file_cache().lock();
         if let Some(ref entry) = *cache {
             if entry.path == path
@@ -263,12 +269,14 @@ fn verify_file_against_expected(path: &Path, expected_sha: &str) -> Result<()> {
         ));
     }
 
-    *verified_file_cache().lock() = Some(VerifiedFileCache {
-        path: path.to_path_buf(),
-        len,
-        modified,
-        sha256: actual,
-    });
+    if safe_to_cache {
+        *verified_file_cache().lock() = Some(VerifiedFileCache {
+            path: path.to_path_buf(),
+            len,
+            modified,
+            sha256: actual,
+        });
+    }
     Ok(())
 }
 
