@@ -833,7 +833,13 @@ export default function App() {
   const handleTogglePlay = useCallback(() => void sendCmd({ type: "toggle_play" }), [sendCmd]);
   const handleNext = useCallback(() => void sendCmd({ type: "next" }), [sendCmd]);
   const handlePrev = useCallback(() => void sendCmd({ type: "previous" }), [sendCmd]);
-  const handleSeek = useCallback((position_secs: number) => void sendCmd({ type: "seek", position_secs }), [sendCmd]);
+  const handleSeek = useCallback(
+    (position_secs: number) => {
+      positionStore.seekOptimistic(position_secs);
+      void sendCmd({ type: "seek", position_secs });
+    },
+    [sendCmd]
+  );
   const handleVolume = useCallback((volume: number) => sendCmd({ type: "set_volume", volume }), [sendCmd]);
   const handleToggleMute = useCallback(() => void sendCmd({ type: "toggle_mute" }), [sendCmd]);
   const handleToggleShuffle = useCallback(() => void sendCmd({ type: "toggle_shuffle" }), [sendCmd]);

@@ -20,7 +20,7 @@ import { Artwork, routeForItem, thumb } from "./HomeView";
 export type DrawerTab = "queue" | "recent" | "lyrics" | "related";
 
 // Anticipate lyric highlights slightly (like Spotify) to offset WASAPI buffer + visual transition latency
-const LYRICS_LOOKAHEAD_MS = 220;
+const LYRICS_LOOKAHEAD_MS = 150;
 
 function formatRelativeTime(unixSecs: number): string {
   const diff = Math.max(0, Math.floor(Date.now() / 1000) - unixSecs);
@@ -204,7 +204,7 @@ function LyricsPanel({
         title: track.title,
         artist: formatArtists(track),
         album: track.album?.name ?? null,
-        durationSecs: Math.round(durationSecs || track.duration_secs || 0) || null,
+        durationSecs: Math.round(track.duration_secs || durationSecs || 0) || null,
       })
       .then((res) => {
         if (active) setLyrics(res);
@@ -279,7 +279,12 @@ function LyricsPanel({
               key={`${line.start_ms}-${i}`}
               ref={active ? activeLineRef : null}
               type="button"
-              onClick={() => onSeek(line.start_ms / 1000)}
+              onClick={() => {
+                userScrolledUntilRef.current = 0;
+                const secs = line.start_ms / 1000;
+                setLivePosSecs(secs);
+                onSeek(secs);
+              }}
               className={`w-full text-left px-2 py-1.5 rounded-lg transition-all duration-150 ${
                 active
                   ? "text-white text-[0.95rem] font-bold bg-white/[0.06] scale-[1.01] origin-left"

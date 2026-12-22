@@ -809,7 +809,7 @@ async fn get_lyrics(
     album: Option<String>,
     duration_secs: Option<u64>,
 ) -> Result<LyricsResult, String> {
-    let cache_key = format!("lyrics:{video_id}");
+    let cache_key = format!("lyrics:v2:{video_id}");
     if let Ok(db) = AppDb::open() {
         if let Some(raw) = db.get_cache_json(&cache_key, 86_400 * 7) {
             if let Ok(parsed) = serde_json::from_str::<LyricsResult>(&raw) {

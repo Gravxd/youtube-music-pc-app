@@ -18,11 +18,140 @@ fn lrclib_http() -> &'static reqwest::Client {
 #[serde(rename_all = "camelCase")]
 struct LrcLibEntry {
     #[serde(default)]
+    track_name: Option<String>,
+    #[serde(default)]
+    artist_name: Option<String>,
+    #[serde(default)]
     synced_lyrics: Option<String>,
     #[serde(default)]
     plain_lyrics: Option<String>,
     #[serde(default)]
     duration: Option<f64>,
+}
+
+const LYRIC_VERSION_MODIFIERS: &[&str] = &[
+    "remix",
+    "live",
+    "acoustic",
+    "sped up",
+    "slowed",
+    "nightcore",
+    "karaoke",
+    "instrumental",
+    "extended",
+    "club mix",
+    "radio edit",
+    "reverb",
+    "8d",
+];
+
+fn strip_featured_artists(title: &str) -> String {
+    let mut s = title.trim().to_string();
+    for (open, close) in [('(', ')'), ('[', ']')] {
+        let mut cursor = 0;
+        while let Some(rel_start) = s[cursor..].find(open) {
+            let start = cursor + rel_start;
+            let Some(rel_end) = s[start..].find(close) else {
+                break;
+            };
+            let end = start + rel_end + 1;
+            let inside = s[start + 1..end - 1].trim().to_ascii_lowercase();
+            if inside.starts_with("feat.")
+                || inside.starts_with("feat ")
+                || inside.starts_with("ft.")
+                || inside.starts_with("ft ")
+                || inside.starts_with("with ")
+            {
+                s.replace_range(start..end, "");
+            } else {
+                cursor = end;
+            }
+        }
+    }
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn has_modifier_mismatch(source_title: &str, candidate_title: &str) -> bool {
+    let src = source_title.to_ascii_lowercase();
+    let cand = candidate_title.to_ascii_lowercase();
+    LYRIC_VERSION_MODIFIERS
+        .iter()
+        .any(|m| src.contains(m) != cand.contains(m))
+}
+
+fn select_best_lrclib_candidate(
+    candidates: Vec<LrcLibEntry>,
+    clean_title: &str,
+    primary_artist: &str,
+    duration_secs: Option<u64>,
+) -> Option<LrcLibEntry> {
+    let target_dur = duration_secs.filter(|d| *d > 0).map(|d| d as f64);
+    let artist_lower = primary_artist.to_ascii_lowercase();
+
+    candidates
+        .into_iter()
+        .filter(|e| {
+            let has_sync = e
+                .synced_lyrics
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            let has_plain = e
+                .plain_lyrics
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            if !has_sync && !has_plain {
+                return false;
+            }
+            // Reject wrong-version synced lyrics (e.g. a 302s Remix for a 242s studio track)
+            if has_sync {
+                if let Some(cand_title) = e.track_name.as_deref() {
+                    if has_modifier_mismatch(clean_title, cand_title) {
+                        return false;
+                    }
+                }
+                if let (Some(t), Some(d)) = (target_dur, e.duration) {
+                    if (t - d).abs() > 10.0 {
+                        return false;
+                    }
+                }
+            }
+            true
+        })
+        .min_by_key(|e| {
+            let has_sync = e
+                .synced_lyrics
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            let sync_penalty: i64 = if has_sync { 0 } else { 10_000 };
+            let modifier_penalty: i64 = if e
+                .track_name
+                .as_deref()
+                .is_some_and(|ct| has_modifier_mismatch(clean_title, ct))
+            {
+                5_000
+            } else {
+                0
+            };
+            let artist_penalty: i64 = if !artist_lower.is_empty() {
+                let ca = e
+                    .artist_name
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if ca.contains(&artist_lower) || artist_lower.contains(&ca) {
+                    0
+                } else {
+                    200
+                }
+            } else {
+                0
+            };
+            let dur_diff: i64 = match (target_dur, e.duration) {
+                (Some(t), Some(d)) => ((t - d).abs() * 10.0) as i64,
+                _ => 50,
+            };
+            sync_penalty + modifier_penalty + artist_penalty + dur_diff
+        })
 }
 
 /// Strip noisy suffixes like "(Official Video)", "[Official Audio]", "(Lyrics)" so LRCLIB matches accurately.
@@ -145,38 +274,58 @@ pub async fn fetch_synced_lyrics(
         return Ok(None);
     }
 
-    // 1. Exact lookup via /api/get
-    let mut params: Vec<(&str, String)> = vec![
-        ("track_name", clean_title.clone()),
-        ("artist_name", primary_artist.to_string()),
-    ];
-    if let Some(alb) = album.filter(|a| !a.trim().is_empty()) {
-        params.push(("album_name", alb.trim().to_string()));
-    }
-    if let Some(dur) = duration_secs.filter(|d| *d > 0) {
-        params.push(("duration", dur.to_string()));
+    let base_title = strip_featured_artists(&clean_title);
+
+    // 1. Exact lookup via /api/get (trying full title first, then base title without "(feat. ...)")
+    let mut title_variants = vec![clean_title.clone()];
+    if !base_title.is_empty() && !base_title.eq_ignore_ascii_case(&clean_title) {
+        title_variants.push(base_title.clone());
     }
 
-    if let Ok(resp) = lrclib_http()
-        .get("https://lrclib.net/api/get")
-        .query(&params)
-        .send()
-        .await
-    {
-        if resp.status().is_success() {
-            if let Ok(entry) = resp.json::<LrcLibEntry>().await {
-                if let Some(res) = entry_to_result(entry) {
-                    return Ok(Some(res));
+    for title_variant in &title_variants {
+        let mut params: Vec<(&str, String)> = vec![
+            ("track_name", title_variant.clone()),
+            ("artist_name", primary_artist.to_string()),
+        ];
+        if let Some(alb) = album.filter(|a| !a.trim().is_empty()) {
+            params.push(("album_name", alb.trim().to_string()));
+        }
+        if let Some(dur) = duration_secs.filter(|d| *d > 0) {
+            params.push(("duration", dur.to_string()));
+        }
+
+        if let Ok(resp) = lrclib_http()
+            .get("https://lrclib.net/api/get")
+            .query(&params)
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(entry) = resp.json::<LrcLibEntry>().await {
+                    let dur_ok = match (duration_secs.filter(|d| *d > 0), entry.duration) {
+                        (Some(t), Some(d)) => (t as f64 - d).abs() <= 10.0,
+                        _ => true,
+                    };
+                    if dur_ok {
+                        if let Some(res) = entry_to_result(entry) {
+                            return Ok(Some(res));
+                        }
+                    }
                 }
             }
         }
     }
 
-    // 2. Fallback to /api/search picking closest duration match that has synced lyrics
-    let q = if primary_artist.is_empty() {
-        clean_title
+    // 2. Fallback to /api/search picking closest duration + non-remix match that has synced lyrics
+    let search_title = if !base_title.is_empty() {
+        base_title
     } else {
-        format!("{clean_title} {primary_artist}")
+        clean_title.clone()
+    };
+    let q = if primary_artist.is_empty() {
+        search_title
+    } else {
+        format!("{search_title} {primary_artist}")
     };
     let resp = lrclib_http()
         .get("https://lrclib.net/api/search")
@@ -192,30 +341,7 @@ pub async fn fetch_synced_lyrics(
         return Ok(None);
     }
 
-    let target_dur = duration_secs.map(|d| d as f64);
-    let best = candidates
-        .into_iter()
-        .filter(|e| {
-            e.synced_lyrics
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty())
-                || e.plain_lyrics
-                    .as_deref()
-                    .is_some_and(|s| !s.trim().is_empty())
-        })
-        .min_by_key(|e| {
-            let has_sync = e
-                .synced_lyrics
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty());
-            let sync_penalty: i64 = if has_sync { 0 } else { 10_000 };
-            let dur_diff: i64 = match (target_dur, e.duration) {
-                (Some(t), Some(d)) => (t - d).abs() as i64,
-                _ => 5,
-            };
-            sync_penalty + dur_diff
-        });
-
+    let best = select_best_lrclib_candidate(candidates, &clean_title, primary_artist, duration_secs);
     Ok(best.and_then(entry_to_result))
 }
 
@@ -285,5 +411,35 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].start_ms, 5_250);
         assert_eq!(lines[0].text, "Valid");
+    }
+
+    #[test]
+    fn rejects_remix_and_mismatched_duration_synced_lyrics() {
+        let remix = LrcLibEntry {
+            track_name: Some("Just Dance (Space Cowboy Remix) (feat. Colby O'Donis)".to_string()),
+            artist_name: Some("Lady Gaga".to_string()),
+            synced_lyrics: Some("[02:03.61] Remix timing".to_string()),
+            plain_lyrics: None,
+            duration: Some(302.0),
+        };
+        let studio = LrcLibEntry {
+            track_name: Some("Just Dance (feat. Colby O'Donis)".to_string()),
+            artist_name: Some("Lady Gaga".to_string()),
+            synced_lyrics: Some("[01:55.63] Studio timing".to_string()),
+            plain_lyrics: None,
+            duration: Some(242.0),
+        };
+        let picked = select_best_lrclib_candidate(
+            vec![remix, studio],
+            "Just Dance (feat. Colby O'Donis)",
+            "Lady Gaga",
+            Some(242),
+        )
+        .expect("should pick studio entry");
+        assert_eq!(
+            picked.track_name.as_deref(),
+            Some("Just Dance (feat. Colby O'Donis)")
+        );
+        assert_eq!(picked.duration, Some(242.0));
     }
 }

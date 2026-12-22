@@ -1867,9 +1867,9 @@ impl PlayerController {
         self.has_loaded_source.store(false, Ordering::Relaxed);
         self.want_playing.store(true, Ordering::Relaxed);
         self.audio.send(AudioCommand::Stop);
-        if let Some(pos) = resume_secs {
-            self.audio.seed_restored_position(pos, resume_dur);
-        }
+        // Always reset duration_ms to the incoming track so UI/lyrics never see the previous song's duration
+        self.audio
+            .seed_restored_position(resume_secs.unwrap_or(0.0), resume_dur);
         self.schedule_playback_persist();
         self.broadcast();
 

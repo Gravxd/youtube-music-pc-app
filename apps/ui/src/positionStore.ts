@@ -50,6 +50,19 @@ export const positionStore = {
     emit();
   },
 
+  seekOptimistic(positionSecs: number) {
+    const clamped =
+      state.durationSecs > 0
+        ? Math.max(0, Math.min(state.durationSecs, positionSecs))
+        : Math.max(0, positionSecs);
+    state = {
+      ...state,
+      positionSecs: clamped,
+      updatedAt: performance.now(),
+    };
+    emit();
+  },
+
   /** Interpolated current playback position in seconds, accounting for playback speed. */
   getInterpolatedSecs(): number {
     if (!state.isPlaying) return state.positionSecs;

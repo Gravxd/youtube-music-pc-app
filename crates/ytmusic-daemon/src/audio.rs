@@ -1917,16 +1917,20 @@ fn decode_media_source_loop(
 
             let secs_u = target_secs.max(0.0).floor() as u64;
             let frac = target_secs.max(0.0) - secs_u as f64;
-            if format
-                .seek(
-                    SeekMode::Accurate,
-                    SeekTo::Time {
-                        time: Time::new(secs_u, frac),
-                        track_id: Some(track_id),
-                    },
-                )
-                .is_ok()
-            {
+            if let Ok(seeked) = format.seek(
+                SeekMode::Accurate,
+                SeekTo::Time {
+                    time: Time::new(secs_u, frac),
+                    track_id: Some(track_id),
+                },
+            ) {
+                let actual_secs = time_base
+                    .map(|tb| {
+                        let t = tb.calc_time(seeked.actual_ts);
+                        t.seconds as f64 + t.frac
+                    })
+                    .filter(|s| s.is_finite() && *s >= 0.0)
+                    .unwrap_or_else(|| target_secs.max(0.0));
                 decoder.reset();
                 resampler.reset(src_rate, target_rate);
                 dsp.lock().reset_filters();
@@ -1934,14 +1938,14 @@ fn decode_media_source_loop(
                 if let Some(deck) = r.deck_mut(generation) {
                     deck.samples.clear();
                     deck.eof = false;
-                    deck.position_frames = (target_secs.max(0.0) * target_rate as f64) as u64;
+                    deck.position_frames = (actual_secs * target_rate as f64) as u64;
                     deck.frac_pos = 0.0;
                     reached_eof = false;
                 } else {
                     return Ok(());
                 }
                 if r.active.generation == generation {
-                    position_ms.store((target_secs * 1000.0) as u64, Ordering::Relaxed);
+                    position_ms.store((actual_secs * 1000.0) as u64, Ordering::Relaxed);
                 }
             }
         }

@@ -88,7 +88,7 @@ export function NowPlayingOverlay({
         title: track.title,
         artist: formatArtists(track),
         album: track.album?.name ?? null,
-        durationSecs: Math.round(snapshot.duration_secs || track.duration_secs || 0) || null,
+        durationSecs: Math.round(track.duration_secs || snapshot.duration_secs || 0) || null,
       })
       .then((res) => {
         if (active) setLyrics(res);
@@ -104,8 +104,8 @@ export function NowPlayingOverlay({
     };
   }, [vid]);
 
-  // Anticipate lyric highlights by 220ms (like Spotify) to offset audio buffer + visual transition latency
-  const posMs = livePosSecs * 1000 + 220;
+  // Anticipate lyric highlights slightly (like Spotify) to offset audio buffer + visual transition latency
+  const posMs = livePosSecs * 1000 + 150;
   const activeLineIdx = useMemo(() => {
     if (!lyrics?.has_timestamps || lyrics.lines.length === 0) return -1;
     let idx = -1;
