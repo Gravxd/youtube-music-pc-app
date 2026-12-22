@@ -139,6 +139,8 @@ export const api = {
     sourceKind?: string | null;
     sourceUrl?: string | null;
     sourceTitle?: string | null;
+    autoSync?: boolean | null;
+    syncIntervalMins?: number | null;
   }) =>
     invoke<ImportCommitResult>("commit_import_playlist", {
       targetPlaylistId: args.targetPlaylistId,
@@ -149,9 +151,21 @@ export const api = {
       sourceKind: args.sourceKind ?? null,
       sourceUrl: args.sourceUrl ?? null,
       sourceTitle: args.sourceTitle ?? null,
+      autoSync: args.autoSync ?? null,
+      syncIntervalMins: args.syncIntervalMins ?? null,
     }),
   getPlaylistSyncLink: (playlistId: string) =>
     invoke<PlaylistSyncLink | null>("get_playlist_sync_link", { playlistId }),
+  updatePlaylistSyncSettings: (
+    playlistId: string,
+    autoSync: boolean,
+    syncIntervalMins: number
+  ) =>
+    invoke<PlaylistSyncLink | null>("update_playlist_sync_settings", {
+      playlistId,
+      autoSync,
+      syncIntervalMins,
+    }),
   removePlaylistSyncLink: (playlistId: string) =>
     invoke<void>("remove_playlist_sync_link", { playlistId }),
   setArtistSubscription: (channelId: string, subscribe: boolean) =>

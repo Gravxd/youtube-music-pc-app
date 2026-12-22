@@ -74,10 +74,22 @@ impl AppDb {
                     source_kind TEXT NOT NULL,
                     source_url TEXT NOT NULL,
                     source_title TEXT NOT NULL,
-                    last_synced_at INTEGER NOT NULL
+                    last_synced_at INTEGER NOT NULL,
+                    auto_sync INTEGER NOT NULL DEFAULT 0,
+                    sync_interval_mins INTEGER NOT NULL DEFAULT 60
                 );
                 ",
             )?;
+
+            // Migrate existing playlist_sync_links tables that predate auto_sync columns
+            let _ = conn.execute(
+                "ALTER TABLE playlist_sync_links ADD COLUMN auto_sync INTEGER NOT NULL DEFAULT 0",
+                [],
+            );
+            let _ = conn.execute(
+                "ALTER TABLE playlist_sync_links ADD COLUMN sync_interval_mins INTEGER NOT NULL DEFAULT 60",
+                [],
+            );
 
             // Prune stale cache entries on first open so the database does not grow unbounded
             let now = Utc::now().timestamp();
@@ -167,21 +179,26 @@ impl AppDb {
 
     pub fn save_playlist_sync_link(&self, link: &PlaylistSyncLink) -> Result<()> {
         let pid = link.playlist_id.strip_prefix("VL").unwrap_or(&link.playlist_id);
+        let interval = link.sync_interval_mins.clamp(15, 1440);
         self.with_conn(|conn| {
             conn.execute(
-                "INSERT INTO playlist_sync_links (playlist_id, source_kind, source_url, source_title, last_synced_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
+                "INSERT INTO playlist_sync_links (playlist_id, source_kind, source_url, source_title, last_synced_at, auto_sync, sync_interval_mins)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                  ON CONFLICT(playlist_id) DO UPDATE SET
                    source_kind = excluded.source_kind,
                    source_url = excluded.source_url,
                    source_title = excluded.source_title,
-                   last_synced_at = excluded.last_synced_at",
+                   last_synced_at = excluded.last_synced_at,
+                   auto_sync = excluded.auto_sync,
+                   sync_interval_mins = excluded.sync_interval_mins",
                 params![
                     pid,
                     link.source_kind,
                     link.source_url,
                     link.source_title,
-                    link.last_synced_at
+                    link.last_synced_at,
+                    i64::from(link.auto_sync),
+                    interval as i64,
                 ],
             )?;
             Ok(())
@@ -192,7 +209,7 @@ impl AppDb {
         let pid = playlist_id.strip_prefix("VL").unwrap_or(playlist_id);
         self.with_conn(|conn| {
             let mut stmt = conn.prepare_cached(
-                "SELECT playlist_id, source_kind, source_url, source_title, last_synced_at
+                "SELECT playlist_id, source_kind, source_url, source_title, last_synced_at, auto_sync, sync_interval_mins
                  FROM playlist_sync_links WHERE playlist_id = ?1",
             )?;
             let link = stmt.query_row(params![pid], |r| {
@@ -202,12 +219,68 @@ impl AppDb {
                     source_url: r.get(2)?,
                     source_title: r.get(3)?,
                     last_synced_at: r.get(4)?,
+                    auto_sync: r.get::<_, i64>(5).unwrap_or(0) != 0,
+                    sync_interval_mins: r.get::<_, i64>(6).unwrap_or(60).clamp(15, 1440) as u32,
                 })
             })?;
             Ok(Some(link))
         })
         .ok()
         .flatten()
+    }
+
+    pub fn list_playlist_sync_links(&self) -> Vec<PlaylistSyncLink> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT playlist_id, source_kind, source_url, source_title, last_synced_at, auto_sync, sync_interval_mins
+                 FROM playlist_sync_links ORDER BY last_synced_at ASC",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(PlaylistSyncLink {
+                        playlist_id: r.get(0)?,
+                        source_kind: r.get(1)?,
+                        source_url: r.get(2)?,
+                        source_title: r.get(3)?,
+                        last_synced_at: r.get(4)?,
+                        auto_sync: r.get::<_, i64>(5).unwrap_or(0) != 0,
+                        sync_interval_mins: r.get::<_, i64>(6).unwrap_or(60).clamp(15, 1440) as u32,
+                    })
+                })?
+                .filter_map(|r| r.ok())
+                .collect();
+            Ok(rows)
+        })
+        .unwrap_or_default()
+    }
+
+    pub fn update_playlist_sync_settings(
+        &self,
+        playlist_id: &str,
+        auto_sync: bool,
+        sync_interval_mins: u32,
+    ) -> Result<Option<PlaylistSyncLink>> {
+        let pid = playlist_id.strip_prefix("VL").unwrap_or(playlist_id);
+        let interval = sync_interval_mins.clamp(15, 1440);
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE playlist_sync_links SET auto_sync = ?2, sync_interval_mins = ?3 WHERE playlist_id = ?1",
+                params![pid, i64::from(auto_sync), interval as i64],
+            )?;
+            Ok(())
+        })?;
+        Ok(self.get_playlist_sync_link(pid))
+    }
+
+    pub fn touch_playlist_sync_timestamp(&self, playlist_id: &str, ts: i64) -> Result<()> {
+        let pid = playlist_id.strip_prefix("VL").unwrap_or(playlist_id);
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE playlist_sync_links SET last_synced_at = ?2 WHERE playlist_id = ?1",
+                params![pid, ts],
+            )?;
+            Ok(())
+        })
     }
 
     pub fn remove_playlist_sync_link(&self, playlist_id: &str) -> Result<()> {

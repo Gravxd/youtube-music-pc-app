@@ -1094,7 +1094,7 @@ export function PlaylistView({
                 }
                 title={
                   syncLink
-                    ? `Linked to ${syncLink.source_url}`
+                    ? `One-way sync from ${syncLink.source_url}`
                     : "Import or sync tracks from Apple Music or Spotify into this playlist"
                 }
                 className={btnSecondary}
@@ -1104,6 +1104,48 @@ export function PlaylistView({
                   ? `Sync from ${syncLink.source_kind === "apple_music" ? "Apple Music" : "Spotify"}`
                   : "Sync tracks"}
               </button>
+            )}
+            {detail.is_editable && syncLink && (
+              <select
+                aria-label="Playlist sync schedule"
+                value={syncLink.auto_sync ? `auto:${syncLink.sync_interval_mins}` : "manual"}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  if (val === "unlink") {
+                    api
+                      .removePlaylistSyncLink(detail.id)
+                      .then(() => {
+                        setSyncLink(null);
+                        onNotify("Sync source unlinked");
+                      })
+                      .catch((err) => onNotify(String(err)));
+                    return;
+                  }
+                  const auto = val.startsWith("auto:");
+                  const mins = auto ? Number(val.slice(5)) || 60 : syncLink.sync_interval_mins;
+                  api
+                    .updatePlaylistSyncSettings(detail.id, auto, mins)
+                    .then((updated) => {
+                      if (updated) setSyncLink(updated);
+                      onNotify(
+                        auto
+                          ? `Auto-sync enabled (every ${mins >= 60 ? `${mins / 60}h` : `${mins}m`}, one-way)`
+                          : "Switched to manual sync only"
+                      );
+                    })
+                    .catch((err) => onNotify(String(err)));
+                }}
+                className={`${inputClass} !w-auto h-8 px-2.5 text-xs cursor-pointer ${
+                  syncLink.auto_sync ? "!border-accent/50 !text-zinc-100" : "!text-zinc-300"
+                }`}
+              >
+                <option value="manual" className="bg-surface-2">Manual sync only</option>
+                <option value="auto:30" className="bg-surface-2">Auto-sync · 30m</option>
+                <option value="auto:60" className="bg-surface-2">Auto-sync · 1h</option>
+                <option value="auto:180" className="bg-surface-2">Auto-sync · 3h</option>
+                <option value="auto:360" className="bg-surface-2">Auto-sync · 6h</option>
+                <option value="unlink" className="bg-surface-2">Unlink source...</option>
+              </select>
             )}
             {detail.is_editable && tracks.length > 1 && (
               <button onClick={() => setShowDedupe(true)} className={btnSecondary}>

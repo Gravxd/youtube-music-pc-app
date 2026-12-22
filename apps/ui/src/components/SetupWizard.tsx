@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import {
   ArrowLeft,
   ArrowRight,
@@ -18,7 +19,7 @@ import {
   Zap,
 } from "lucide-react";
 import { api } from "../api";
-import type { AccountInfo, AppConfig, AudioQuality, StreamDeckStatus } from "../types";
+import type { AccountInfo, AppConfig, AudioQuality, StreamDeckStatus, YtdlpStatus } from "../types";
 import { Artwork, btnPrimary, btnSecondary, inputClass } from "./HomeView";
 import { OutputDeviceSelect, StatusBadge, Toggle } from "./SettingsView";
 import {
@@ -61,9 +62,23 @@ export function SetupWizard({
   const [saving, setSaving] = useState(false);
   const [streamDeck, setStreamDeck] = useState<StreamDeckStatus | null>(null);
   const [installingSd, setInstallingSd] = useState(false);
+  const [ytdlp, setYtdlp] = useState<YtdlpStatus | null>(null);
+  const [installingYtdlp, setInstallingYtdlp] = useState(false);
 
   useEffect(() => {
     api.getStreamDeckStatus().then(setStreamDeck).catch(() => {});
+    api.getYtdlpStatus().then(setYtdlp).catch(() => {});
+    const unlistenInstalling = listen<boolean>("ytdlp-installing", (ev) => {
+      setInstallingYtdlp(Boolean(ev.payload));
+    });
+    const unlistenStatus = listen<YtdlpStatus>("ytdlp-status", (ev) => {
+      setYtdlp(ev.payload);
+      setInstallingYtdlp(false);
+    });
+    return () => {
+      unlistenInstalling.then((u) => u()).catch(() => {});
+      unlistenStatus.then((u) => u()).catch(() => {});
+    };
   }, []);
 
   const update = (patch: Partial<AppConfig>) => {
@@ -90,6 +105,19 @@ export function SetupWizard({
       onNotify(`Stream Deck install failed: ${String(e)}`);
     } finally {
       setInstallingSd(false);
+    }
+  };
+
+  const installYtdlp = async () => {
+    setInstallingYtdlp(true);
+    try {
+      const next = await api.installYtdlp();
+      setYtdlp(next);
+      onNotify("Playback engine ready");
+    } catch (e) {
+      onNotify(`Playback engine setup failed: ${String(e)}`);
+    } finally {
+      setInstallingYtdlp(false);
     }
   };
 
@@ -407,6 +435,34 @@ export function SetupWizard({
                     checked={draft.launch_on_startup}
                     onChange={(launch_on_startup) => update({ launch_on_startup })}
                   />
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-4 px-4 py-3.5">
+                  <div>
+                    <div className="text-xs font-medium text-zinc-100">Playback engine (yt-dlp)</div>
+                    <div className="text-xs text-zinc-400 mt-0.5">
+                      Verified automatically on first launch for instant, reliable streaming.
+                    </div>
+                  </div>
+                  {ytdlp?.installed ? (
+                    <StatusBadge ok>
+                      Ready{ytdlp.version ? ` (${ytdlp.version})` : ""}
+                    </StatusBadge>
+                  ) : installingYtdlp ? (
+                    <span className="inline-flex items-center gap-1.5 text-xs text-zinc-300">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-accent" />
+                      Setting up...
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={installYtdlp}
+                      className={btnSecondary}
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      Install now
+                    </button>
+                  )}
                 </div>
               </div>
             </div>

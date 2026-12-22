@@ -9,6 +9,7 @@ pub mod lyrics;
 pub mod models;
 pub mod scrobbler;
 pub mod secrets;
+pub mod ytdlp;
 
 use directories::ProjectDirs;
 use std::path::PathBuf;

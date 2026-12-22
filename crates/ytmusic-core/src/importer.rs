@@ -87,6 +87,14 @@ pub struct PlaylistSyncLink {
     pub source_url: String,
     pub source_title: String,
     pub last_synced_at: i64,
+    #[serde(default)]
+    pub auto_sync: bool,
+    #[serde(default = "default_sync_interval_mins")]
+    pub sync_interval_mins: u32,
+}
+
+fn default_sync_interval_mins() -> u32 {
+    60
 }
 
 /// Fetches and parses a shared Apple Music or Spotify playlist URL (strictly HTTPS + allowlisted hosts).

@@ -1072,61 +1072,68 @@ impl InnerTubeClient {
         Ok((head_bytes, total_len, matched_itag, stream_info))
     }
 
-    /// Fast direct InnerTube `player` resolution attempting mobile/embedded profiles that return direct audio/mp4 URLs.
+    /// Fast direct InnerTube `player` resolution attempting client profiles that return direct audio/mp4 URLs.
     /// Intentionally sent without web session cookies to avoid mixing web cookies with mobile client identities.
     pub async fn resolve_direct_audio_stream(
         &self,
         video_id: &str,
         quality: &AudioQuality,
     ) -> Result<StreamInfo> {
-        let profiles: &[(&str, &str, &str, &str)] = &[
-            (
-                "IOS_MUSIC",
-                "7.25",
-                "26",
-                "com.google.ios.youtubemusic/7.25 (iPhone16,2; U; CPU iOS 18_1 like Mac OS X)",
-            ),
+        let profiles: &[(&str, &str, Value)] = &[
             (
                 "ANDROID_VR",
-                "1.60.19",
-                "28",
-                "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+                "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+                json!({
+                    "clientName": "ANDROID_VR",
+                    "clientVersion": "1.65.10",
+                    "deviceMake": "Oculus",
+                    "deviceModel": "Quest 3",
+                    "osName": "Android",
+                    "osVersion": "12L",
+                    "androidSdkVersion": 32,
+                    "hl": "en",
+                    "gl": "US"
+                }),
             ),
             (
-                "ANDROID_MUSIC",
-                "7.25.51",
-                "21",
-                "com.google.android.apps.youtube.music/7.25.51 (Linux; U; Android 14; en_US; Pixel 8 Pro) gzip",
+                "IOS",
+                "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)",
+                json!({
+                    "clientName": "IOS",
+                    "clientVersion": "20.10.4",
+                    "deviceMake": "Apple",
+                    "deviceModel": "iPhone16,2",
+                    "osName": "iPhone",
+                    "osVersion": "18.3.2.22D82",
+                    "hl": "en",
+                    "gl": "US"
+                }),
             ),
         ];
 
         let mut last_err = anyhow!("No playable audio stream returned by InnerTube");
 
-        for (client_name, client_version, client_id, ua) in profiles {
+        for (client_name, ua, client_ctx) in profiles {
             let mut headers = HeaderMap::new();
             headers.insert(USER_AGENT, HeaderValue::from_str(ua)?);
-            headers.insert("X-YouTube-Client-Name", HeaderValue::from_str(client_id)?);
-            headers.insert(
-                "X-YouTube-Client-Version",
-                HeaderValue::from_str(client_version)?,
-            );
 
             let body = json!({
                 "videoId": video_id,
                 "context": {
-                    "client": {
-                        "clientName": client_name,
-                        "clientVersion": client_version,
-                        "hl": "en",
-                        "gl": "US"
-                    }
+                    "client": client_ctx
                 },
                 "contentCheckOk": true,
                 "racyCheckOk": true
             });
 
-            let url = format!("{YTM_API_BASE}/player?prettyPrint=false");
-            let resp = match self.http.post(&url).headers(headers).json(&body).send().await {
+            let resp = match self
+                .http
+                .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+                .headers(headers)
+                .json(&body)
+                .send()
+                .await
+            {
                 Ok(r) => r,
                 Err(e) => {
                     last_err = anyhow!("InnerTube player ({client_name}): {}", e.without_url());

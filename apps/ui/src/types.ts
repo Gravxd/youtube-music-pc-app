@@ -356,6 +356,8 @@ export interface PlaylistSyncLink {
   source_url: string;
   source_title: string;
   last_synced_at: number;
+  auto_sync: boolean;
+  sync_interval_mins: number;
 }
 
 export interface ImportCommitResult {

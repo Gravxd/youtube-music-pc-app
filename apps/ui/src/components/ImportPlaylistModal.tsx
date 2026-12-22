@@ -96,6 +96,8 @@ export function ImportPlaylistModal({
   );
   const [newTitle, setNewTitle] = useState("");
   const [privacy, setPrivacy] = useState("PRIVATE");
+  const [enableAutoSync, setEnableAutoSync] = useState(false);
+  const [autoSyncInterval, setAutoSyncInterval] = useState(60);
 
   const [phase, setPhase] = useState<Phase>("source");
   const [error, setError] = useState<string | null>(null);
@@ -311,6 +313,8 @@ export function ImportPlaylistModal({
         sourceKind: external.source_kind,
         sourceUrl: external.source_url,
         sourceTitle: external.title,
+        autoSync: external.source_url ? enableAutoSync : null,
+        syncIntervalMins: external.source_url ? autoSyncInterval : null,
       });
 
       onCompleted({
@@ -753,6 +757,38 @@ export function ImportPlaylistModal({
             )}
           </div>
 
+          {external.source_url && (
+            <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg bg-surface-0 border border-white/[0.06]">
+              <label className="flex items-center gap-2 text-xs text-zinc-200 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={enableAutoSync}
+                  disabled={phase === "saving"}
+                  onChange={(e) => setEnableAutoSync(e.target.checked)}
+                  className="accent-[var(--ytm-accent)] rounded"
+                />
+                <span>
+                  Auto-sync new tracks in background{" "}
+                  <span className="text-zinc-400">(one-way, never removes your YTM songs)</span>
+                </span>
+              </label>
+              {enableAutoSync && (
+                <select
+                  value={autoSyncInterval}
+                  disabled={phase === "saving"}
+                  onChange={(e) => setAutoSyncInterval(Number(e.target.value))}
+                  aria-label="Auto-sync interval"
+                  className="h-7 px-2 rounded-md bg-surface-1 border border-white/[0.08] text-xs text-zinc-200 focus:outline-none focus:border-accent"
+                >
+                  <option value={30} className="bg-surface-2">Every 30 min</option>
+                  <option value={60} className="bg-surface-2">Every 1 hour</option>
+                  <option value={180} className="bg-surface-2">Every 3 hours</option>
+                  <option value={360} className="bg-surface-2">Every 6 hours</option>
+                </select>
+              )}
+            </div>
+          )}
+
           {error && (
             <p role="alert" className="text-xs text-rose-400">
               {error}
@@ -778,9 +814,18 @@ export function ImportPlaylistModal({
                 Cancel
               </button>
               {destMode === "existing" && selectedRows.size === 0 ? (
-                <button type="button" onClick={onClose} className={btnPrimary}>
-                  <CheckCircle2 className="w-3.5 h-3.5" />
-                  Already up to date
+                <button
+                  type="button"
+                  disabled={phase === "saving"}
+                  onClick={() => (external.source_url ? void handleCommit() : onClose())}
+                  className={btnPrimary}
+                >
+                  {phase === "saving" ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                  )}
+                  {external.source_url ? "Up to date · Save link" : "Already up to date"}
                 </button>
               ) : (
                 <button

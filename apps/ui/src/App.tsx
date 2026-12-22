@@ -493,6 +493,21 @@ export default function App() {
     const unlistenAuthErr = listen<string>("auth-error", (ev) => {
       notify(`Sign-in error: ${ev.payload}`);
     });
+    const unlistenAutoSync = listen<{
+      playlist_id: string;
+      browse_id: string;
+      source_title: string;
+      source_kind: string;
+      added_count: number;
+    }>("playlist-auto-synced", (ev) => {
+      const p = ev.payload;
+      const src = p.source_kind === "apple_music" ? "Apple Music" : "Spotify";
+      notify(
+        `Auto-synced ${p.added_count} new track${p.added_count === 1 ? "" : "s"} from ${src}`
+      );
+      setPlaylistRefreshSeq((s) => s + 1);
+      void refreshPlaylists(true);
+    });
 
     return () => {
       unlistenSnap.then((u) => u()).catch(() => {});
@@ -500,6 +515,7 @@ export default function App() {
       unlistenUpdate.then((u) => u()).catch(() => {});
       unlistenAuth.then((u) => u()).catch(() => {});
       unlistenAuthErr.then((u) => u()).catch(() => {});
+      unlistenAutoSync.then((u) => u()).catch(() => {});
     };
   }, [applySnapshot, notify, refreshPlaylists]);
 

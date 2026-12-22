@@ -14,7 +14,8 @@ use ytmusic_core::db::AppDb;
 use ytmusic_core::innertube::InnerTubeClient;
 use ytmusic_core::models::{is_valid_video_id, AudioQuality, StreamInfo};
 use ytmusic_core::secrets::secure_remove_file;
-use ytmusic_core::{audio_cache_dir, bin_dir};
+use ytmusic_core::ytdlp::{ensure_ytdlp_installed, find_ytdlp_path};
+use ytmusic_core::audio_cache_dir;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -27,6 +28,7 @@ type InFlightMap = HashMap<String, (u64, watch::Receiver<Option<InFlightResult>>
 
 static NEXT_FLIGHT_ID: AtomicU64 = AtomicU64::new(1);
 static RATE_LIMIT_UNTIL_EPOCH: AtomicU64 = AtomicU64::new(0);
+static YTDLP_AUTOINSTALL_BACKOFF_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 fn in_flight_map() -> &'static Mutex<InFlightMap> {
     static MAP: OnceLock<Mutex<InFlightMap>> = OnceLock::new();
@@ -195,30 +197,30 @@ pub struct StreamResolver;
 
 impl StreamResolver {
     pub fn ytdlp_path(config: &AppConfig) -> Option<PathBuf> {
-        if let Some(custom) = &config.custom_ytdlp_path {
-            let trimmed = custom.trim();
-            // Reject UNC / network paths for safety
-            if !trimmed.is_empty() && !trimmed.starts_with("\\\\") && !trimmed.starts_with("//") {
-                let p = PathBuf::from(trimmed);
-                if p.is_file() {
-                    return Some(p);
-                }
+        find_ytdlp_path(config)
+    }
+
+    async fn ensure_ytdlp_for_playback(config: &AppConfig) -> Option<PathBuf> {
+        if let Some(p) = Self::ytdlp_path(config) {
+            return Some(p);
+        }
+        if !config.prefer_ytdlp_fallback {
+            return None;
+        }
+        let now = Utc::now().timestamp().max(0) as u64;
+        if YTDLP_AUTOINSTALL_BACKOFF_EPOCH.load(Ordering::Relaxed) > now {
+            return None;
+        }
+        info!("yt-dlp not found; auto-installing verified release for first-run playback");
+        let ua = format!("YTMDesktop/{}", env!("CARGO_PKG_VERSION"));
+        match ensure_ytdlp_installed(&ua).await {
+            Ok(_) => Self::ytdlp_path(config),
+            Err(e) => {
+                warn!("Automatic yt-dlp setup failed: {e}");
+                YTDLP_AUTOINSTALL_BACKOFF_EPOCH.store(now.saturating_add(300), Ordering::Relaxed);
+                None
             }
         }
-        let managed = bin_dir().join(if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" });
-        if managed.is_file() {
-            return Some(managed);
-        }
-        let probe = if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" };
-        if let Ok(paths) = std::env::var("PATH") {
-            for dir in std::env::split_paths(&paths) {
-                let candidate = dir.join(probe);
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
-            }
-        }
-        None
     }
 
     pub fn is_cached(video_id: &str) -> bool {
@@ -271,7 +273,7 @@ impl StreamResolver {
         }
 
         // 1. Two-stage bit-exact instant start (~200-350ms to first audio frame!)
-        if config.prefer_ytdlp_fallback && Self::ytdlp_path(config).is_some() {
+        if config.prefer_ytdlp_fallback && Self::ensure_ytdlp_for_playback(config).await.is_some() {
             match client
                 .fetch_ios_instant_head(video_id, &config.audio_quality)
                 .await
@@ -491,7 +493,7 @@ impl StreamResolver {
         check_rate_limit_cooldown()?;
 
         if config.prefer_ytdlp_fallback {
-            if let Some(ytdlp) = Self::ytdlp_path(config) {
+            if let Some(ytdlp) = Self::ensure_ytdlp_for_playback(config).await {
                 let _permit = foreground_semaphore()
                     .acquire()
                     .await

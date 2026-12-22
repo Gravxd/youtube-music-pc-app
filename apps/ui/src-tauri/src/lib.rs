@@ -4,7 +4,6 @@ mod updater;
 
 use futures_util::StreamExt;
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use std::process::Command;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
@@ -32,6 +31,10 @@ use ytmusic_core::scrobbler::{
 use ytmusic_core::secrets::{
     bump_auth_epoch, clear_auth_session, load_or_create_ipc_token, load_scrobbler_credentials,
     read_ipc_token, save_scrobbler_credentials, scrobbler_vault_path, vault_path,
+};
+use ytmusic_core::ytdlp::{
+    ensure_ytdlp_installed, find_ytdlp_path, get_ytdlp_status_blocking, install_or_update_ytdlp,
+    YtdlpStatus,
 };
 
 #[cfg(windows)]
@@ -1232,6 +1235,8 @@ async fn commit_import_playlist(
     source_kind: Option<String>,
     source_url: Option<String>,
     source_title: Option<String>,
+    auto_sync: Option<bool>,
+    sync_interval_mins: Option<u32>,
 ) -> Result<ImportCommitResult, String> {
     let client = build_innertube()?;
     if !client.is_authenticated() {
@@ -1302,12 +1307,16 @@ async fn commit_import_playlist(
         let _ = db.invalidate_cache_prefix("playlist:");
         if let (Some(kind), Some(url)) = (source_kind, source_url) {
             if !url.trim().is_empty() {
+                let prev = db.get_playlist_sync_link(&playlist_id);
                 let link = PlaylistSyncLink {
                     playlist_id: playlist_id.clone(),
                     source_kind: kind,
                     source_url: url,
                     source_title: source_title.unwrap_or_else(|| title.clone()),
                     last_synced_at: chrono::Utc::now().timestamp(),
+                    auto_sync: auto_sync.unwrap_or_else(|| prev.as_ref().is_some_and(|p| p.auto_sync)),
+                    sync_interval_mins: sync_interval_mins
+                        .unwrap_or_else(|| prev.as_ref().map_or(60, |p| p.sync_interval_mins)),
                 };
                 let _ = db.save_playlist_sync_link(&link);
             }
@@ -1336,10 +1345,105 @@ fn get_playlist_sync_link(playlist_id: String) -> Option<PlaylistSyncLink> {
 }
 
 #[tauri::command]
+fn update_playlist_sync_settings(
+    playlist_id: String,
+    auto_sync: bool,
+    sync_interval_mins: u32,
+) -> Result<Option<PlaylistSyncLink>, String> {
+    let db = AppDb::open().map_err(|e| e.to_string())?;
+    db.update_playlist_sync_settings(&playlist_id, auto_sync, sync_interval_mins)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn remove_playlist_sync_link(playlist_id: String) -> Result<(), String> {
     let db = AppDb::open().map_err(|e| e.to_string())?;
     db.remove_playlist_sync_link(&playlist_id)
         .map_err(|e| e.to_string())
+}
+
+#[derive(Clone, Serialize)]
+struct PlaylistAutoSyncedEvent {
+    playlist_id: String,
+    browse_id: String,
+    source_title: String,
+    source_kind: String,
+    added_count: usize,
+}
+
+/// Non-destructive one-way sync: adds newly discovered high-confidence tracks from the
+/// linked Apple Music / Spotify playlist without removing anything already in YTM.
+async fn run_one_way_auto_sync(link: &PlaylistSyncLink) -> Result<usize, String> {
+    use std::sync::Arc;
+
+    let client = build_innertube()?;
+    if !client.is_authenticated() {
+        return Ok(0);
+    }
+
+    let external = fetch_external_playlist_url(&link.source_url)
+        .await
+        .map_err(|e| e.to_string())?;
+    if external.tracks.is_empty() {
+        return Ok(0);
+    }
+
+    let existing_ids: Arc<std::collections::HashSet<String>> = Arc::new(
+        client
+            .get_all_playlist_video_ids(&link.playlist_id)
+            .await
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .collect(),
+    );
+
+    let indexed: Vec<(usize, ExternalTrack)> = external.tracks.into_iter().enumerate().collect();
+    let mut matched: Vec<(usize, MatchedImportTrack)> = futures_util::stream::iter(indexed)
+        .map(|(idx, src)| {
+            let c = client.clone();
+            let ex = existing_ids.clone();
+            async move { (idx, match_external_track(&c, &src, &ex).await) }
+        })
+        .buffer_unordered(2)
+        .collect()
+        .await;
+    matched.sort_by_key(|(idx, _)| *idx);
+
+    let mut seen_new = std::collections::HashSet::new();
+    let mut to_add = Vec::new();
+    for (_, item) in matched {
+        if item.already_in_target {
+            continue;
+        }
+        // Only auto-add confident matches in background; ambiguous ones stay for manual sync review
+        if let Some(best) = item.best {
+            if best.score >= 70
+                && !existing_ids.contains(&best.track.video_id)
+                && seen_new.insert(best.track.video_id.clone())
+            {
+                to_add.push(best.track.video_id);
+            }
+        }
+    }
+
+    let added = if to_add.is_empty() {
+        0
+    } else {
+        client
+            .add_many_to_playlist(&link.playlist_id, &to_add)
+            .await
+            .map_err(|e| e.to_string())?
+    };
+
+    if let Ok(db) = AppDb::open() {
+        let _ = db.touch_playlist_sync_timestamp(&link.playlist_id, chrono::Utc::now().timestamp());
+        if added > 0 {
+            let _ = db.invalidate_cache_prefix("playlist:");
+            let _ = db.invalidate_cache_prefix("library:");
+        }
+    }
+
+    Ok(added)
 }
 
 // --- Settings, Audio Devices, yt-dlp Manager, Cache ---
@@ -1419,50 +1523,6 @@ fn list_audio_devices() -> Vec<AudioDeviceInfo> {
     list_output_devices()
 }
 
-#[derive(Serialize)]
-struct YtdlpStatus {
-    installed: bool,
-    path: Option<String>,
-    version: Option<String>,
-}
-
-fn get_ytdlp_status_blocking() -> YtdlpStatus {
-    let cfg = AppConfig::load_or_default().unwrap_or_default();
-    let managed = ytmusic_core::bin_dir().join(if cfg!(windows) {
-        "yt-dlp.exe"
-    } else {
-        "yt-dlp"
-    });
-    let candidate = cfg
-        .custom_ytdlp_path
-        .map(PathBuf::from)
-        .filter(|p| p.is_file())
-        .or_else(|| managed.is_file().then_some(managed));
-
-    if let Some(p) = candidate {
-        let mut cmd = Command::new(&p);
-        #[cfg(windows)]
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        let ver = cmd
-            .arg("--version")
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
-        YtdlpStatus {
-            installed: true,
-            path: Some(p.to_string_lossy().to_string()),
-            version: ver,
-        }
-    } else {
-        YtdlpStatus {
-            installed: false,
-            path: None,
-            version: None,
-        }
-    }
-}
-
 #[tauri::command]
 async fn get_ytdlp_status() -> YtdlpStatus {
     tokio::task::spawn_blocking(get_ytdlp_status_blocking)
@@ -1475,103 +1535,16 @@ async fn get_ytdlp_status() -> YtdlpStatus {
 }
 
 #[tauri::command]
-async fn install_ytdlp() -> Result<YtdlpStatus, String> {
-    const MAX_YTDLP_BYTES: usize = 100 * 1024 * 1024;
-    let bin_name = if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" };
-    let dest = ytmusic_core::bin_dir().join(bin_name);
-    let client = reqwest::Client::builder()
-        .user_agent(format!("YTMDesktop/{CURRENT_VERSION}"))
-        .connect_timeout(std::time::Duration::from_secs(15))
-        .read_timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|e| e.to_string())?;
-
-    // Resolve the latest release tag first so both the binary and SHA2-256SUMS come from the exact same tag
-    let latest_resp = client
-        .get("https://github.com/yt-dlp/yt-dlp/releases/latest")
-        .send()
+async fn install_ytdlp(app: AppHandle) -> Result<YtdlpStatus, String> {
+    let _ = app.emit("ytdlp-installing", true);
+    let res = install_or_update_ytdlp(&format!("YTMDesktop/{CURRENT_VERSION}"))
         .await
-        .map_err(|e| format!("Could not resolve yt-dlp release: {}", e.without_url()))?;
-    let tag_url = latest_resp.url().as_str().to_string();
-    let tag = tag_url
-        .rsplit("/tag/")
-        .next()
-        .filter(|t| !t.is_empty() && !t.contains('/') && !t.contains(".."))
-        .ok_or_else(|| "Could not determine latest yt-dlp release tag".to_string())?
-        .to_string();
-
-    let sums_url = format!("https://github.com/yt-dlp/yt-dlp/releases/download/{tag}/SHA2-256SUMS");
-    let sums_resp = client
-        .get(&sums_url)
-        .send()
-        .await
-        .map_err(|e| format!("Failed downloading yt-dlp checksums: {}", e.without_url()))?;
-    if !sums_resp.status().is_success() {
-        return Err(format!(
-            "Failed downloading yt-dlp checksums (HTTP {})",
-            sums_resp.status()
-        ));
+        .map_err(|e| e.to_string());
+    let _ = app.emit("ytdlp-installing", false);
+    if let Ok(ref status) = res {
+        let _ = app.emit("ytdlp-status", status);
     }
-    let sums_text = sums_resp.text().await.map_err(|e| e.to_string())?;
-    let expected_sha = sums_text
-        .lines()
-        .find_map(|line| {
-            let mut parts = line.split_whitespace();
-            let hash = parts.next()?;
-            let name = parts.next()?.trim_start_matches('*');
-            (name == bin_name && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
-                .then(|| hash.to_ascii_lowercase())
-        })
-        .ok_or_else(|| format!("No SHA-256 checksum found for {bin_name} in yt-dlp {tag}"))?;
-
-    let bin_url = format!("https://github.com/yt-dlp/yt-dlp/releases/download/{tag}/{bin_name}");
-    let resp = client
-        .get(&bin_url)
-        .send()
-        .await
-        .map_err(|e| format!("Download failed: {}", e.without_url()))?;
-    if !resp.status().is_success() {
-        return Err(format!("Download failed: HTTP {}", resp.status()));
-    }
-    if resp
-        .content_length()
-        .is_some_and(|len| len as usize > MAX_YTDLP_BYTES)
-    {
-        return Err("yt-dlp binary exceeds maximum allowed size".to_string());
-    }
-
-    let mut bytes = Vec::new();
-    let mut stream = resp.bytes_stream();
-    while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res.map_err(|e| format!("Download interrupted: {e}"))?;
-        if bytes.len().saturating_add(chunk.len()) > MAX_YTDLP_BYTES {
-            return Err("yt-dlp binary exceeded maximum allowed size".to_string());
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-
-    let actual_sha: String = Sha256::digest(&bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    if actual_sha != expected_sha {
-        return Err("yt-dlp SHA-256 checksum verification failed".to_string());
-    }
-
-    let dest_c = dest.clone();
-    tokio::task::spawn_blocking(move || -> Result<(), String> {
-        let tmp = dest_c.with_extension(format!("{}.download", uuid::Uuid::new_v4()));
-        std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
-        if let Err(e) = std::fs::rename(&tmp, &dest_c) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e.to_string());
-        }
-        Ok(())
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-
-    Ok(get_ytdlp_status().await)
+    res
 }
 
 #[derive(Serialize)]
@@ -1799,6 +1772,24 @@ pub fn run() {
             });
             ensure_daemon_running();
             start_daemon_sse_bridge(app.handle().clone());
+            // Auto-bootstrap yt-dlp on first launch so brand-new installs play music immediately
+            let app_ytdlp = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let cfg = AppConfig::load_or_default().unwrap_or_default();
+                if cfg.prefer_ytdlp_fallback && find_ytdlp_path(&cfg).is_none() {
+                    let _ = app_ytdlp.emit("ytdlp-installing", true);
+                    match ensure_ytdlp_installed(&format!("YTMDesktop/{CURRENT_VERSION}")).await {
+                        Ok(status) => {
+                            info!("Auto-installed yt-dlp {:?}", status.version);
+                            let _ = app_ytdlp.emit("ytdlp-status", status);
+                        }
+                        Err(e) => {
+                            warn!("Background yt-dlp auto-install failed: {e}");
+                        }
+                    }
+                    let _ = app_ytdlp.emit("ytdlp-installing", false);
+                }
+            });
             // Smart cookie freshness check: every 25 minutes, verify in pure Rust whether the
             // session is still valid, and only spin up the hidden WebView2 if rotation is needed.
             let app_refresh = app.handle().clone();
@@ -1838,6 +1829,54 @@ pub fn run() {
                         mgr.spawn_check(app_upd.clone(), true, false);
                     }
                     tokio::time::sleep(std::time::Duration::from_secs(4 * 60 * 60)).await;
+                }
+            });
+            // Optional one-way background playlist auto-sync (only runs for playlists the user opted into)
+            let app_sync = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+                loop {
+                    let links = AppDb::open()
+                        .map(|db| db.list_playlist_sync_links())
+                        .unwrap_or_default();
+                    let now = chrono::Utc::now().timestamp();
+                    for link in links {
+                        if !link.auto_sync {
+                            continue;
+                        }
+                        let interval_secs = (link.sync_interval_mins.max(15) as i64) * 60;
+                        if now.saturating_sub(link.last_synced_at) < interval_secs {
+                            continue;
+                        }
+                        match run_one_way_auto_sync(&link).await {
+                            Ok(added) if added > 0 => {
+                                info!(
+                                    "Auto-synced {added} new track(s) into playlist {} from {}",
+                                    link.playlist_id, link.source_kind
+                                );
+                                let browse_id = if link.playlist_id.starts_with("VL") {
+                                    link.playlist_id.clone()
+                                } else {
+                                    format!("VL{}", link.playlist_id)
+                                };
+                                let _ = app_sync.emit(
+                                    "playlist-auto-synced",
+                                    PlaylistAutoSyncedEvent {
+                                        playlist_id: link.playlist_id,
+                                        browse_id,
+                                        source_title: link.source_title,
+                                        source_kind: link.source_kind,
+                                        added_count: added,
+                                    },
+                                );
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                warn!("Auto-sync failed for {}: {e}", link.playlist_id);
+                            }
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(5 * 60)).await;
                 }
             });
             Ok(())
@@ -1924,6 +1963,7 @@ pub fn run() {
             match_import_tracks,
             commit_import_playlist,
             get_playlist_sync_link,
+            update_playlist_sync_settings,
             remove_playlist_sync_link,
             set_artist_subscription,
             get_scrobbler_status,
