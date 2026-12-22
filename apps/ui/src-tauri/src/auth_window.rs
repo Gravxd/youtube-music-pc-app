@@ -4,16 +4,27 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
-use ytmusic_core::innertube::InnerTubeClient;
-use ytmusic_core::models::AccountInfo;
-use ytmusic_core::secrets::{save_auth_session, GoogleAuthSession};
 use tracing::{info, warn};
 use url::Url;
+use ytmusic_core::innertube::InnerTubeClient;
+use ytmusic_core::models::AccountInfo;
+use ytmusic_core::secrets::{
+    current_auth_epoch, save_auth_session, save_auth_session_if_epoch, vault_path,
+    GoogleAuthSession,
+};
 
 const LOGIN_WINDOW_LABEL: &str = "google-login";
 const REFRESH_WINDOW_LABEL: &str = "google-cookie-refresh";
 
 static REFRESH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+struct RefreshFlagGuard;
+
+impl Drop for RefreshFlagGuard {
+    fn drop(&mut self) {
+        REFRESH_IN_FLIGHT.store(false, Ordering::SeqCst);
+    }
+}
 
 const ALLOWED_COOKIE_NAMES: &[&str] = &[
     "SAPISID",
@@ -37,9 +48,37 @@ const ALLOWED_COOKIE_NAMES: &[&str] = &[
     "__Secure-3PSIDCC",
 ];
 
+fn is_exact_ytm_url(u: &Url) -> bool {
+    u.scheme() == "https"
+        && u.host_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case("music.youtube.com"))
+}
+
+fn is_allowed_auth_navigation(u: &Url) -> bool {
+    if u.as_str() == "about:blank" {
+        return true;
+    }
+    if u.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = u.host_str() else {
+        return false;
+    };
+    let lower = host.to_ascii_lowercase();
+    lower == "google.com"
+        || lower.ends_with(".google.com")
+        || lower == "youtube.com"
+        || lower.ends_with(".youtube.com")
+        || lower == "gstatic.com"
+        || lower.ends_with(".gstatic.com")
+        || lower == "googleapis.com"
+        || lower.ends_with(".googleapis.com")
+        || lower == "googleusercontent.com"
+        || lower.ends_with(".googleusercontent.com")
+}
+
 /// Persistent, isolated WebView2 profile used solely for Google sign-in and
-/// silent background cookie rotation (Google's __Secure-1PSIDTS / SIDCC tokens
-/// rotate every ~10-15 min). Separate from the main UI WebView so the UI never
+/// silent background cookie rotation. Separate from the main UI WebView so the UI never
 /// touches Google cookies or third-party scripts.
 pub fn persistent_auth_profile_dir() -> PathBuf {
     let dir = ytmusic_core::data_dir().join("auth_profile");
@@ -47,11 +86,35 @@ pub fn persistent_auth_profile_dir() -> PathBuf {
     dir
 }
 
-pub fn wipe_auth_profile_dir() {
-    let dir = ytmusic_core::data_dir().join("auth_profile");
-    if dir.exists() {
-        let _ = std::fs::remove_dir_all(&dir);
+pub fn close_auth_windows(app: &AppHandle) {
+    for label in [LOGIN_WINDOW_LABEL, REFRESH_WINDOW_LABEL] {
+        if let Some(win) = app.get_webview_window(label) {
+            let _ = win.close();
+        }
     }
+}
+
+pub async fn wipe_auth_profile_dir_retry() -> Result<()> {
+    let dir = ytmusic_core::data_dir().join("auth_profile");
+    if !dir.exists() {
+        return Ok(());
+    }
+    let mut last_err = None;
+    for delay_ms in [150u64, 300, 600, 1000] {
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            }
+        }
+    }
+    if dir.exists() {
+        if let Some(e) = last_err {
+            return Err(anyhow!("Could not completely wipe auth_profile: {e}"));
+        }
+    }
+    Ok(())
 }
 
 fn harvest_cookies_from_window(win: &WebviewWindow) -> GoogleAuthSession {
@@ -80,6 +143,7 @@ fn harvest_cookies_from_window(win: &WebviewWindow) -> GoogleAuthSession {
 async fn save_and_broadcast_session(
     app: &AppHandle,
     mut session: GoogleAuthSession,
+    expected_epoch: Option<u64>,
     emit_event: bool,
 ) -> Result<AccountInfo> {
     let mut verified_info = AccountInfo::default();
@@ -97,14 +161,22 @@ async fn save_and_broadcast_session(
         return Err(anyhow!("Captured cookies were not accepted as signed in"));
     }
 
-    save_auth_session(&session)?;
+    match expected_epoch {
+        Some(epoch) => {
+            if !save_auth_session_if_epoch(&session, epoch)? {
+                return Err(anyhow!("Auth session changed during refresh; discarded stale cookies"));
+            }
+        }
+        None => {
+            save_auth_session(&session)?;
+        }
+    }
+
     info!(
-        "Encrypted and saved Google auth session ({} cookies, account={:?}) via Windows DPAPI",
+        "Encrypted and saved Google auth session ({} cookies) via Windows DPAPI",
         session.cookies.len(),
-        session.account_name
     );
 
-    // Clear stale empty library cache and reload daemon vault
     if let Ok(db) = ytmusic_core::db::AppDb::open() {
         let _ = db.invalidate_cache_prefix("library:");
         let _ = db.invalidate_cache_prefix("home:");
@@ -118,8 +190,6 @@ async fn save_and_broadcast_session(
 }
 
 /// Opens the isolated WebView2 Google sign-in window on YouTube Music.
-/// Preserves the isolated `auth_profile` directory so Google's rotating
-/// __Secure-1PSIDTS / SIDCC cookies can be silently refreshed in the background.
 pub async fn open_google_login(app: AppHandle) -> Result<()> {
     if let Some(existing) = app.get_webview_window(LOGIN_WINDOW_LABEL) {
         let _ = existing.set_focus();
@@ -141,6 +211,7 @@ pub async fn open_google_login(app: AppHandle) -> Result<()> {
     .center()
     .resizable(true)
     .data_directory(profile)
+    .on_navigation(is_allowed_auth_navigation)
     .build()
     .map_err(|e| anyhow!("Could not open Google sign-in window: {e}"))?;
 
@@ -156,10 +227,7 @@ pub async fn open_google_login(app: AppHandle) -> Result<()> {
                 break;
             };
 
-            let on_ytm = win
-                .url()
-                .map(|u| u.host_str().is_some_and(|h| h.ends_with("music.youtube.com")))
-                .unwrap_or(false);
+            let on_ytm = win.url().map(|u| is_exact_ytm_url(&u)).unwrap_or(false);
             if !on_ytm {
                 continue;
             }
@@ -182,7 +250,7 @@ pub async fn open_google_login(app: AppHandle) -> Result<()> {
         }
 
         if let Some(session) = captured {
-            if let Err(e) = save_and_broadcast_session(&app_c, session, true).await {
+            if let Err(e) = save_and_broadcast_session(&app_c, session, None, true).await {
                 warn!("Failed saving verified DPAPI auth session: {e}");
                 let _ = app_c.emit("auth-error", e.to_string());
             }
@@ -195,9 +263,12 @@ pub async fn open_google_login(app: AppHandle) -> Result<()> {
 
 /// Silently spins up a hidden WebView2 against the persistent `auth_profile`
 /// for a few seconds so Google rotates `__Secure-1PSIDTS` / `SIDCC`, harvests
-/// the fresh cookies into the DPAPI vault, and closes the hidden WebView2
-/// (returning to 0 MB extra RAM).
+/// the fresh cookies into the DPAPI vault, and closes the hidden WebView2.
+/// Only runs when a DPAPI vault already exists so signed-out users never spawn hidden WebViews.
 pub async fn silent_refresh_cookies(app: &AppHandle) -> Result<AccountInfo> {
+    if !vault_path().exists() {
+        return Ok(AccountInfo::default());
+    }
     let profile = ytmusic_core::data_dir().join("auth_profile");
     if !profile.exists() {
         return Ok(AccountInfo::default());
@@ -206,23 +277,25 @@ pub async fn silent_refresh_cookies(app: &AppHandle) -> Result<AccountInfo> {
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
     {
-        // Another refresh is already in progress; wait briefly and check vault
         tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-        let auth = ytmusic_core::secrets::load_auth_session().ok().flatten();
-        if let Ok(c) = InnerTubeClient::new(auth) {
+        if let Ok(c) = InnerTubeClient::from_vault() {
             if let Ok(info) = c.get_account_info().await {
                 return Ok(info);
             }
         }
         return Ok(AccountInfo::default());
     }
+    let _guard = RefreshFlagGuard;
+    let start_epoch = current_auth_epoch();
 
-    let result = run_silent_refresh(app, profile).await;
-    REFRESH_IN_FLIGHT.store(false, Ordering::SeqCst);
-    result
+    run_silent_refresh(app, profile, start_epoch).await
 }
 
-async fn run_silent_refresh(app: &AppHandle, profile: PathBuf) -> Result<AccountInfo> {
+async fn run_silent_refresh(
+    app: &AppHandle,
+    profile: PathBuf,
+    start_epoch: u64,
+) -> Result<AccountInfo> {
     if let Some(existing) = app.get_webview_window(REFRESH_WINDOW_LABEL) {
         let _ = existing.close();
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -239,22 +312,21 @@ async fn run_silent_refresh(app: &AppHandle, profile: PathBuf) -> Result<Account
     .visible(false)
     .skip_taskbar(true)
     .data_directory(profile)
+    .on_navigation(is_allowed_auth_navigation)
     .build()
     .map_err(|e| anyhow!("Silent cookie refresh window failed: {e}"))?;
 
-    // Allow WebView2 to load music.youtube.com and run Google's RotateCookies handshake
     let mut refreshed: Option<AccountInfo> = None;
     for attempt in 0..8 {
         tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+        if current_auth_epoch() != start_epoch {
+            break;
+        }
         let Some(win) = app.get_webview_window(REFRESH_WINDOW_LABEL) else {
             break;
         };
-        let on_ytm = win
-            .url()
-            .map(|u| u.host_str().is_some_and(|h| h.ends_with("music.youtube.com")))
-            .unwrap_or(false);
+        let on_ytm = win.url().map(|u| is_exact_ytm_url(&u)).unwrap_or(false);
         if !on_ytm {
-            // Redirected to accounts.google.com login page -> session genuinely expired
             if attempt >= 3 {
                 break;
             }
@@ -265,10 +337,13 @@ async fn run_silent_refresh(app: &AppHandle, profile: PathBuf) -> Result<Account
         }
         let candidate = harvest_cookies_from_window(&win);
         if candidate.is_valid() {
-            if let Ok(info) = save_and_broadcast_session(app, candidate, false).await {
-                info!("Silent Google cookie rotation succeeded");
-                refreshed = Some(info);
-                break;
+            match save_and_broadcast_session(app, candidate, Some(start_epoch), false).await {
+                Ok(info) => {
+                    info!("Silent Google cookie rotation succeeded");
+                    refreshed = Some(info);
+                    break;
+                }
+                Err(_) => break,
             }
         }
     }

@@ -29,6 +29,7 @@ export function ArtistView({
   isPlaying,
   onNavigate,
   onPlayTrack,
+  onStartRadio,
   onOpenContextMenu,
   onNotify,
 }: {
@@ -38,6 +39,7 @@ export function ArtistView({
   isPlaying: boolean;
   onNavigate: (r: Route) => void;
   onPlayTrack: (track: Track, context?: Track[], startIndex?: number) => void;
+  onStartRadio: (track: Track) => void;
   onOpenContextMenu: (e: React.MouseEvent, track: Track) => void;
   onNotify: (msg: string) => void;
 }) {
@@ -69,9 +71,9 @@ export function ArtistView({
   const { top_songs: topSongs, channel_id: channelId, subscribed } = artist;
   const playback = { currentVideoId, isPlaying, onNavigate, onPlayTrack, onOpenContextMenu };
 
-  // Artist mixes can't be browsed as playlists, so seed Up Next with the mix id on a single track
+  // Artist mixes can't be browsed as playlists, so seed Up Next via explicit StartRadio
   const playMix = (playlistId: string | null, seed: Track) =>
-    onPlayTrack({ ...seed, playlist_id: playlistId });
+    onStartRadio({ ...seed, playlist_id: playlistId });
   const randomSong = () => topSongs[Math.floor(Math.random() * topSongs.length)];
 
   const toggleSubscription = async () => {

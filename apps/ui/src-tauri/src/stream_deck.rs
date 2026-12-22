@@ -8,7 +8,7 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-pub const BUNDLED_PLUGIN_VERSION: &str = "0.1.3.0";
+pub const BUNDLED_PLUGIN_VERSION: &str = "0.1.4.0";
 const PLUGIN_FOLDER_NAME: &str = "com.grav.ytmusicv2.sdPlugin";
 
 const EMBEDDED_FILES: &[(&str, &[u8])] = &[
@@ -237,7 +237,7 @@ pub fn get_status() -> StreamDeckStatus {
     }
 }
 
-pub fn install_or_update() -> anyhow::Result<StreamDeckStatus> {
+pub fn install_or_update(restart_app: bool) -> anyhow::Result<StreamDeckStatus> {
     // Clean up legacy plugin folder if upgrading from an earlier dev build
     let legacy = plugins_root().join("com.grav.tempo.sdPlugin");
     if legacy.exists() {
@@ -254,7 +254,9 @@ pub fn install_or_update() -> anyhow::Result<StreamDeckStatus> {
         fs::write(&dest, bytes)?;
     }
 
-    restart_stream_deck_if_running();
+    if restart_app {
+        restart_stream_deck_if_running();
+    }
     Ok(get_status())
 }
 
@@ -268,8 +270,31 @@ pub fn uninstall() -> anyhow::Result<StreamDeckStatus> {
 }
 
 #[cfg(windows)]
+fn resolve_stream_deck_exe() -> Option<PathBuf> {
+    let probe = std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "(Get-Process -Name StreamDeck -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Path)",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_file());
+    if probe.is_some() {
+        return probe;
+    }
+    let fallback = PathBuf::from(r"C:\Program Files\Elgato\StreamDeck\StreamDeck.exe");
+    fallback.is_file().then_some(fallback)
+}
+
+#[cfg(windows)]
 fn restart_stream_deck_if_running() {
-    let sd_exe = PathBuf::from(r"C:\Program Files\Elgato\StreamDeck\StreamDeck.exe");
     let check = std::process::Command::new("tasklist")
         .args(["/FI", "IMAGENAME eq StreamDeck.exe"])
         .creation_flags(CREATE_NO_WINDOW)
@@ -277,16 +302,20 @@ fn restart_stream_deck_if_running() {
     let running = check
         .map(|o| String::from_utf8_lossy(&o.stdout).contains("StreamDeck.exe"))
         .unwrap_or(false);
-    if running && sd_exe.exists() {
-        let _ = std::process::Command::new("taskkill")
-            .args(["/F", "/IM", "StreamDeck.exe"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
-        std::thread::sleep(std::time::Duration::from_millis(600));
-        let _ = std::process::Command::new(sd_exe)
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
+    if !running {
+        return;
     }
+    let Some(sd_exe) = resolve_stream_deck_exe() else {
+        return;
+    };
+    let _ = std::process::Command::new("taskkill")
+        .args(["/F", "/IM", "StreamDeck.exe"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    let _ = std::process::Command::new(sd_exe)
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
 }
 
 #[cfg(not(windows))]

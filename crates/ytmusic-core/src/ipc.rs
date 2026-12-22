@@ -24,6 +24,9 @@ pub enum DaemonCommand {
         #[serde(default)]
         shuffle: bool,
     },
+    StartRadio {
+        track: Track,
+    },
     AddToQueue {
         track: Track,
         #[serde(default)]
@@ -70,6 +73,7 @@ pub enum DaemonCommand {
     PrewarmTracks {
         video_ids: Vec<String>,
     },
+    ClearAudioCache,
     ShowWindow,
     Shutdown,
 }

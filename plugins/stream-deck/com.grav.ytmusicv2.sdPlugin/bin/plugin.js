@@ -11,13 +11,16 @@ const path = require("node:path");
 
 const DAEMON_HOST = "127.0.0.1";
 const DAEMON_PORT = 47831;
-const REQUEST_TIMEOUT = 3000;
+const REQUEST_TIMEOUT = 4000;
+const COMMAND_TIMEOUT = 10000;
 const RECONNECT_MIN = 1000;
-const RECONNECT_MAX = 15000;
+const RECONNECT_MAX = 5000;
 const VOLUME_STEP = 0.04;
 const ARTWORK_CACHE_SIZE = 16;
 const ARTWORK_ATTEMPTS = 3;
 const ARTWORK_RETRY_DELAY = 1500;
+const ARTWORK_FAIL_COOLDOWN = 30000;
+const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
 const ACTION_PLAY_PAUSE = "com.grav.ytmusicv2.play-pause";
 const ACTION_NEXT = "com.grav.ytmusicv2.next";
@@ -56,9 +59,14 @@ class MiniWebSocket {
     this.buf = Buffer.alloc(0);
     this.upgraded = false;
     this.fragments = [];
+    this.expectedAccept = "";
 
     this.socket = net.createConnection({ host: "127.0.0.1", port }, () => {
       const key = crypto.randomBytes(16).toString("base64");
+      this.expectedAccept = crypto
+        .createHash("sha1")
+        .update(key + WS_GUID)
+        .digest("base64");
       const req = [
         "GET / HTTP/1.1",
         `Host: 127.0.0.1:${port}`,
@@ -113,6 +121,15 @@ class MiniWebSocket {
     if (!this.upgraded) {
       const idx = this.buf.indexOf("\r\n\r\n");
       if (idx === -1) return;
+      const head = this.buf.subarray(0, idx).toString("latin1");
+      const lines = head.split("\r\n");
+      const statusOk = /^HTTP\/1\.1\s+101\b/i.test(lines[0] || "");
+      const acceptLine = lines.find((l) => /^sec-websocket-accept\s*:/i.test(l));
+      const acceptVal = acceptLine ? acceptLine.split(":").slice(1).join(":").trim() : "";
+      if (!statusOk || acceptVal !== this.expectedAccept) {
+        this.socket.destroy();
+        return;
+      }
       this.buf = this.buf.subarray(idx + 4);
       this.upgraded = true;
       if (this.onOpen) this.onOpen();
@@ -169,16 +186,25 @@ class MiniWebSocket {
         this.fragments = [raw];
       } else if (opcode === 0x0) {
         this.fragments.push(raw);
+      } else {
+        continue;
       }
 
       if (fin && this.fragments.length > 0) {
         const text = Buffer.concat(this.fragments).toString("utf8");
         this.fragments = [];
+        let msg;
         try {
-          const msg = JSON.parse(text);
-          if (this.onMessage) this.onMessage(msg);
+          msg = JSON.parse(text);
         } catch {
-          // ignore malformed messages
+          continue;
+        }
+        if (this.onMessage) {
+          try {
+            this.onMessage(msg);
+          } catch (err) {
+            console.error("Stream Deck message handler error:", err);
+          }
         }
       }
     }
@@ -198,7 +224,7 @@ function readDaemonToken() {
   }
 }
 
-function openRequest(method, reqPath, headers = {}) {
+function openRequest(method, reqPath, headers = {}, timeout = REQUEST_TIMEOUT) {
   const token = readDaemonToken();
   return http.request({
     host: DAEMON_HOST,
@@ -206,12 +232,12 @@ function openRequest(method, reqPath, headers = {}) {
     path: reqPath,
     method,
     agent: false,
-    timeout: REQUEST_TIMEOUT,
+    timeout,
     headers: token ? { ...headers, "X-YTMV2-Token": token } : headers,
   });
 }
 
-function ytmusicv2Request(method, reqPath, bodyObj) {
+function ytmusicv2Request(method, reqPath, bodyObj, timeout = REQUEST_TIMEOUT) {
   return new Promise((resolve, reject) => {
     const payload = bodyObj ? JSON.stringify(bodyObj) : "";
     const req = openRequest(
@@ -222,7 +248,8 @@ function ytmusicv2Request(method, reqPath, bodyObj) {
             "Content-Type": "application/json",
             "Content-Length": Buffer.byteLength(payload),
           }
-        : {}
+        : {},
+      timeout
     );
     req.on("response", (res) => {
       const chunks = [];
@@ -256,7 +283,7 @@ const DIAL_ICONS = {
   muted: loadIcon("dial-muted@2x.png"),
 };
 
-// Visible keys and dials: context -> { action, isEncoder, sent }
+// Visible keys and dials: context -> { action, isEncoder, sent, playRenderKey }
 const instances = new Map();
 
 // Latest PlayerSnapshot, or null while YTM Desktop is offline
@@ -309,7 +336,9 @@ function connectEvents() {
     if (!streamActive) setSnapshot(status);
   };
 
-  const onData = (data) => {
+  const onEvent = (eventName, data) => {
+    // High-frequency position ticks don't affect Stream Deck buttons or dials
+    if (eventName === "position") return;
     try {
       const next = JSON.parse(data);
       received = true;
@@ -334,7 +363,7 @@ function connectEvents() {
     // The stream may stay quiet while nothing is playing
     req.setTimeout(0);
     reconnectDelay = RECONNECT_MIN;
-    readEventStream(res, onData);
+    readEventStream(res, onEvent);
 
     const status = await fetchStatus();
     if (status && !received && !closed) setSnapshot(status);
@@ -342,8 +371,9 @@ function connectEvents() {
   req.end();
 }
 
-function readEventStream(res, onData) {
+function readEventStream(res, onEvent) {
   let buf = "";
+  let eventName = "message";
   let data = [];
   res.setEncoding("utf8");
   res.on("data", (chunk) => {
@@ -351,19 +381,23 @@ function readEventStream(res, onData) {
     buf = lines.pop();
     for (const raw of lines) {
       const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
-      if (line.startsWith("data:")) {
-        data.push(line.slice(5));
-      } else if (line === "" && data.length > 0) {
-        onData(data.join("\n"));
-        data = [];
+      if (line.startsWith("event:")) {
+        eventName = line.slice(6).trim() || "message";
+      } else if (line.startsWith("data:")) {
+        data.push(line.startsWith("data: ") ? line.slice(6) : line.slice(5));
+      } else if (line === "") {
+        if (data.length > 0) {
+          onEvent(eventName, data.join("\n"));
+          data = [];
+        }
+        eventName = "message";
       }
     }
   });
 }
 
 async function sendCommand(command) {
-  await ytmusicv2Request("POST", "/command", command);
-  // YTM Desktop is clearly up, so don't sit out the rest of the backoff
+  await ytmusicv2Request("POST", "/command", command, COMMAND_TIMEOUT);
   if (!streamActive) {
     reconnectDelay = RECONNECT_MIN;
     connectEvents();
@@ -372,33 +406,36 @@ async function sendCommand(command) {
 
 /* Artwork */
 
-// video_id -> data URL, or null while loading or unavailable
+// video_id -> { url: string | null, failedAt: number }
 const artworkCache = new Map();
 
 function getArtwork(videoId) {
-  if (!artworkCache.has(videoId)) {
-    if (artworkCache.size >= ARTWORK_CACHE_SIZE) {
+  const entry = artworkCache.get(videoId);
+  if (!entry || (entry.url === null && entry.failedAt > 0 && Date.now() - entry.failedAt > ARTWORK_FAIL_COOLDOWN)) {
+    if (artworkCache.size >= ARTWORK_CACHE_SIZE && !artworkCache.has(videoId)) {
       artworkCache.delete(artworkCache.keys().next().value);
     }
-    artworkCache.set(videoId, null);
+    artworkCache.set(videoId, { url: null, failedAt: 0 });
     loadArtwork(videoId, 1);
+    return null;
   }
-  return artworkCache.get(videoId);
+  return entry.url;
 }
 
 async function loadArtwork(videoId, attempt) {
   const image = await ytmusicv2Request("GET", "/artwork/current").then(toDataUrl, () => null);
 
-  // The endpoint only serves the current track, so a late response may be for another one
   if (snapshot?.current_track?.video_id !== videoId) {
-    artworkCache.delete(videoId);
+    if (artworkCache.get(videoId)?.url === null) artworkCache.delete(videoId);
     return;
   }
   if (image) {
-    artworkCache.set(videoId, image);
+    artworkCache.set(videoId, { url: image, failedAt: 0 });
     renderAll();
   } else if (attempt < ARTWORK_ATTEMPTS) {
     setTimeout(loadArtwork, ARTWORK_RETRY_DELAY, videoId, attempt + 1);
+  } else {
+    artworkCache.set(videoId, { url: null, failedAt: Date.now() });
   }
 }
 
@@ -411,9 +448,41 @@ function toDataUrl(buf) {
 
 /* Rendering */
 
-function truncate(text, max) {
-  const chars = Array.from(text);
-  return chars.length > max ? `${chars.slice(0, max - 1).join("").trimEnd()}…` : text;
+// Counts CJK / full-width code points as width 2 so non-Latin titles don't overflow the 144px key
+function charWidth(ch) {
+  const cp = ch.codePointAt(0) || 0;
+  if (
+    (cp >= 0x1100 && cp <= 0x115f) ||
+    (cp >= 0x2e80 && cp <= 0xa4cf) ||
+    (cp >= 0xac00 && cp <= 0xd7a3) ||
+    (cp >= 0xf900 && cp <= 0xfaff) ||
+    (cp >= 0xfe10 && cp <= 0xfe6f) ||
+    (cp >= 0xff00 && cp <= 0xff60) ||
+    (cp >= 0xffe0 && cp <= 0xffe6) ||
+    (cp >= 0x20000 && cp <= 0x2fffd)
+  ) {
+    return 2;
+  }
+  return 1;
+}
+
+function displayWidth(text) {
+  let w = 0;
+  for (const ch of text) w += charWidth(ch);
+  return w;
+}
+
+function truncate(text, maxWidth) {
+  if (displayWidth(text) <= maxWidth) return text;
+  let out = "";
+  let w = 0;
+  for (const ch of text) {
+    const cw = charWidth(ch);
+    if (w + cw > maxWidth - 1) break;
+    out += ch;
+    w += cw;
+  }
+  return `${out.trimEnd()}…`;
 }
 
 // Drops suffixes such as "(Official Video)" or "[Remastered]"
@@ -439,7 +508,6 @@ function currentState(action) {
   }
 }
 
-// Snapshots arrive constantly during playback, so only send what changed
 function update(context, instance, event, payload) {
   const key = JSON.stringify(payload);
   if (instance.sent[event] === key) return;
@@ -456,7 +524,25 @@ function escapeXml(text) {
     .replace(/'/g, "&apos;");
 }
 
-// Wraps a track title cleanly onto 1 or 2 short lines so it never clips on a 72x72 key
+function splitAtWidth(text, maxWidth) {
+  let left = "";
+  let right = "";
+  let w = 0;
+  let split = false;
+  for (const ch of text) {
+    const cw = charWidth(ch);
+    if (!split && w + cw <= maxWidth) {
+      left += ch;
+      w += cw;
+    } else {
+      split = true;
+      right += ch;
+    }
+  }
+  return [left, right];
+}
+
+// Wraps a track title cleanly onto 1 or 2 short lines using visual width
 function wrapTitle(text, maxPerLine = 13, maxLines = 2) {
   const words = String(text || "").trim().split(/\s+/).filter(Boolean);
   if (words.length === 0) return [];
@@ -465,14 +551,14 @@ function wrapTitle(text, maxPerLine = 13, maxLines = 2) {
 
   for (const word of words) {
     if (!cur) {
-      if (Array.from(word).length > maxPerLine) {
+      if (displayWidth(word) > maxPerLine) {
         if (lines.length === maxLines - 1) {
           lines.push(truncate(word, maxPerLine));
           return lines;
         }
-        const chars = Array.from(word);
-        lines.push(chars.slice(0, maxPerLine).join(""));
-        cur = chars.slice(maxPerLine).join("");
+        const [head, tail] = splitAtWidth(word, maxPerLine);
+        lines.push(head);
+        cur = tail;
       } else {
         cur = word;
       }
@@ -480,7 +566,7 @@ function wrapTitle(text, maxPerLine = 13, maxLines = 2) {
     }
 
     const candidate = `${cur} ${word}`;
-    if (Array.from(candidate).length <= maxPerLine) {
+    if (displayWidth(candidate) <= maxPerLine) {
       cur = candidate;
     } else if (lines.length === maxLines - 1) {
       lines.push(truncate(candidate, maxPerLine));
@@ -495,7 +581,6 @@ function wrapTitle(text, maxPerLine = 13, maxLines = 2) {
   return lines.slice(0, maxLines);
 }
 
-// Renders a clean 144x144 key with framed artwork, play/pause badge, and wrapped title below
 function buildPlayPauseSvg(artworkUrl, title, playing) {
   const lines = wrapTitle(title, 13, 2);
   const badgeColor = playing ? "#ff0033" : "#27272c";
@@ -539,6 +624,7 @@ function renderPlayPause(context, instance) {
   const playing = Boolean(snapshot?.is_playing);
 
   if (!snapshot) {
+    instance.playRenderKey = null;
     update(context, instance, "setImage", { target: 0 });
     update(context, instance, "setTitle", { title: "Offline", target: 0 });
     return;
@@ -546,12 +632,18 @@ function renderPlayPause(context, instance) {
 
   if (track?.title) {
     const artwork = getArtwork(track.video_id);
-    const svg = buildPlayPauseSvg(artwork, cleanTitle(track.title), playing);
-    update(context, instance, "setImage", { image: svg, target: 0 });
+    const cleaned = cleanTitle(track.title);
+    const renderKey = `${track.video_id}|${artwork ? artwork.length : 0}|${cleaned}|${playing ? 1 : 0}`;
+    if (instance.playRenderKey !== renderKey) {
+      instance.playRenderKey = renderKey;
+      const svg = buildPlayPauseSvg(artwork, cleaned, playing);
+      update(context, instance, "setImage", { image: svg, target: 0 });
+    }
     update(context, instance, "setTitle", { title: "", target: 0 });
     return;
   }
 
+  instance.playRenderKey = null;
   update(context, instance, "setImage", { target: 0 });
   update(context, instance, "setTitle", { title: playing ? "Pause" : "Play", target: 0 });
 }
@@ -593,7 +685,6 @@ function renderAll() {
 let pendingTicks = 0;
 let volumeBusy = false;
 
-// Merges fast dial turns into one request at a time
 async function adjustVolume(context, ticks) {
   pendingTicks += ticks;
   if (volumeBusy) return;
@@ -612,7 +703,6 @@ async function adjustVolume(context, ticks) {
   }
 }
 
-// Accepts a bare playlist ID or any link with a "list" parameter
 function parsePlaylistId(input) {
   const text = String(input || "").trim();
   const match = /[?&]list=([\w-]+)/.exec(text);
@@ -642,7 +732,6 @@ function onKeyDown(action, context, payload) {
     return;
   }
 
-  // Multi Actions can ask for a specific state; skip the toggle if it's already set
   const desired = payload.userDesiredState;
   if (payload.isInMultiAction && snapshot && desired === currentState(action)) return;
 
@@ -654,7 +743,12 @@ const ws = new MiniWebSocket(
   port,
   ({ event, action, context, payload = {} }) => {
     if (event === "willAppear") {
-      const instance = { action, isEncoder: payload.controller === "Encoder", sent: {} };
+      const instance = {
+        action,
+        isEncoder: payload.controller === "Encoder",
+        sent: {},
+        playRenderKey: null,
+      };
       instances.set(context, instance);
       render(context, instance);
     } else if (event === "willDisappear") {

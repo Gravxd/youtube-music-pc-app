@@ -29,6 +29,9 @@
         border-color: #ff0033;
         outline: none;
       }
+      input[type="text"].invalid {
+        border-color: #f43f5e;
+      }
       input[type="checkbox"] {
         margin: 0;
         accent-color: #ff0033;
@@ -37,6 +40,9 @@
         margin: 6px 0 14px;
         color: #a3a3a8;
         font-size: 11px;
+      }
+      p.error {
+        color: #fb7185;
       }
       .check {
         display: flex;
@@ -49,16 +55,45 @@
   <body>
     <label for="playlist">Playlist ID</label>
     <input id="playlist" type="text" placeholder="PL…" spellcheck="false" autocomplete="off" />
-    <p>Paste a playlist ID or a YouTube Music playlist link.</p>
+    <p id="hint">Paste a playlist ID or a YouTube Music playlist link.</p>
     <label class="check"><input id="shuffle" type="checkbox" /> Shuffle</label>
 
     <script>
       const playlist = document.getElementById("playlist");
       const shuffle = document.getElementById("shuffle");
+      const hint = document.getElementById("hint");
+
+      function parsePlaylistId(input) {
+        const text = String(input || "").trim();
+        const match = /[?&]list=([\w-]+)/.exec(text);
+        if (match) return match[1];
+        return /^[\w-]+$/.test(text) ? text : null;
+      }
+
+      function updateValidation() {
+        const raw = playlist.value.trim();
+        if (!raw) {
+          playlist.classList.remove("invalid");
+          hint.classList.remove("error");
+          hint.textContent = "Paste a playlist ID or a YouTube Music playlist link.";
+          return;
+        }
+        const parsed = parsePlaylistId(raw);
+        if (parsed) {
+          playlist.classList.remove("invalid");
+          hint.classList.remove("error");
+          hint.textContent = `Ready — playlist ID: ${parsed}`;
+        } else {
+          playlist.classList.add("invalid");
+          hint.classList.add("error");
+          hint.textContent = "Invalid playlist ID or link. Paste a YouTube Music playlist URL containing ?list=... or a valid ID.";
+        }
+      }
 
       function applySettings(settings) {
         if (document.activeElement !== playlist) playlist.value = settings.playlistId || "";
         shuffle.checked = Boolean(settings.shuffle);
+        updateValidation();
       }
 
       // Called by the Stream Deck app once the inspector has loaded.
@@ -68,6 +103,7 @@
         const ws = new WebSocket(`ws://127.0.0.1:${port}`);
 
         const save = () => {
+          updateValidation();
           if (ws.readyState !== WebSocket.OPEN) return;
           ws.send(
             JSON.stringify({

@@ -195,7 +195,16 @@ pub struct AccountInfo {
     pub cookie_count: usize,
 }
 
+/// Validates that a YouTube video ID is a safe 11-character base64url token (prevents path traversal).
+pub fn is_valid_video_id(video_id: &str) -> bool {
+    video_id.len() == 11
+        && video_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct EqSettings {
     pub enabled: bool,
     pub preset: String,
@@ -258,6 +267,68 @@ pub struct PlayerSnapshot {
     pub output_device: Option<String>,
     pub last_error: Option<String>,
     #[serde(default)]
+    pub error_seq: u64,
+    #[serde(default)]
     pub queue_notice: Option<String>,
     pub revision: u64,
+}
+
+/// Lightweight 250ms SSE tick payload so playing updates never clone or serialize the full queue.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PositionTick {
+    pub position_secs: f64,
+    pub duration_secs: f64,
+    pub is_playing: bool,
+    pub is_buffering: bool,
+    pub revision: u64,
+}
+
+/// Snapshot of the player's queue and playback position persisted across restarts.
+/// Restored paused on next launch so the user sees their last track & timestamp without auto-playing.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct PersistedPlaybackState {
+    pub queue: Vec<Track>,
+    pub original_queue: Vec<Track>,
+    pub index: Option<usize>,
+    pub position_secs: f64,
+    pub duration_secs: f64,
+    pub shuffle: bool,
+    pub repeat: RepeatMode,
+    pub autoplay: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persisted_playback_state_roundtrip() {
+        let track = Track {
+            video_id: "dQw4w9WgXcQ".to_string(),
+            title: "Test Track".to_string(),
+            duration_secs: Some(212),
+            ..Default::default()
+        };
+        let state = PersistedPlaybackState {
+            queue: vec![track.clone()],
+            original_queue: vec![track],
+            index: Some(0),
+            position_secs: 93.5,
+            duration_secs: 212.0,
+            shuffle: true,
+            repeat: RepeatMode::All,
+            autoplay: false,
+        };
+        let json = serde_json::to_string(&state).unwrap();
+        let parsed: PersistedPlaybackState = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.queue.len(), 1);
+        assert_eq!(parsed.queue[0].video_id, "dQw4w9WgXcQ");
+        assert_eq!(parsed.index, Some(0));
+        assert!((parsed.position_secs - 93.5).abs() < 1e-6);
+        assert!((parsed.duration_secs - 212.0).abs() < 1e-6);
+        assert!(parsed.shuffle);
+        assert_eq!(parsed.repeat, RepeatMode::All);
+        assert!(!parsed.autoplay);
+    }
 }

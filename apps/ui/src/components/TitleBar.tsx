@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from "react";
+import React, { memo, useState, useEffect } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   ChevronLeft,
@@ -19,6 +19,7 @@ interface TitleBarProps {
   canGoBack: boolean;
   canGoForward: boolean;
   sidebarCollapsed: boolean;
+  searchQuery?: string;
   onToggleSidebar: () => void;
   onBack: () => void;
   onForward: () => void;
@@ -29,10 +30,11 @@ interface TitleBarProps {
   daemonRunning: boolean;
 }
 
-export function TitleBar({
+export const TitleBar = memo(function TitleBar({
   canGoBack,
   canGoForward,
   sidebarCollapsed,
+  searchQuery,
   onToggleSidebar,
   onBack,
   onForward,
@@ -42,9 +44,15 @@ export function TitleBar({
   onSignIn,
   daemonRunning,
 }: TitleBarProps) {
-  const [searchInput, setSearchInput] = useState("");
+  const [searchInput, setSearchInput] = useState(searchQuery ?? "");
   const [isMaximized, setIsMaximized] = useState(false);
   const [avatarFailed, setAvatarFailed] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (searchQuery !== undefined) {
+      setSearchInput(searchQuery);
+    }
+  }, [searchQuery]);
 
   useEffect(() => {
     const win = getCurrentWindow();
@@ -234,4 +242,4 @@ export function TitleBar({
       </div>
     </header>
   );
-}
+});

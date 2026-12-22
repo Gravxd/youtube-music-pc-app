@@ -1,22 +1,21 @@
 use crate::player::PlayerController;
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::stream::{self, Stream};
+use serde_json::json;
 use std::convert::Infallible;
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
-use ytmusic_core::ipc::{
-    DaemonCommand, DAEMON_IPC_HOST, DAEMON_IPC_PORT, IPC_TOKEN_HEADER,
-};
-use ytmusic_core::secrets::constant_time_eq;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt;
 use tracing::{info, warn};
+use ytmusic_core::ipc::{DaemonCommand, DAEMON_IPC_HOST, DAEMON_IPC_PORT, IPC_TOKEN_HEADER};
+use ytmusic_core::secrets::constant_time_eq;
 
 #[derive(Clone)]
 struct ServerState {
@@ -26,7 +25,7 @@ struct ServerState {
 
 /// Rejects any request carrying a browser `Origin` header, validates the `Host` header
 /// against loopback (defense-in-depth against DNS rebinding), and verifies the IPC token
-/// in constant time.
+/// in constant time. Runs as middleware BEFORE request bodies are parsed.
 fn verify_ipc_request(headers: &HeaderMap, expected_token: &str) -> Result<(), StatusCode> {
     if headers.contains_key("origin") {
         warn!("Rejected localhost IPC request with browser Origin header");
@@ -36,15 +35,11 @@ fn verify_ipc_request(headers: &HeaderMap, expected_token: &str) -> Result<(), S
         let valid_host = host.eq_ignore_ascii_case(&format!("{DAEMON_IPC_HOST}:{DAEMON_IPC_PORT}"))
             || host.eq_ignore_ascii_case(&format!("localhost:{DAEMON_IPC_PORT}"));
         if !valid_host {
-            warn!("Rejected localhost IPC request with unexpected Host header: {host}");
+            warn!("Rejected localhost IPC request with unexpected Host header");
             return Err(StatusCode::FORBIDDEN);
         }
     }
-    let Some(provided) = headers
-        .get(IPC_TOKEN_HEADER)
-        
-        .and_then(|v| v.to_str().ok())
-    else {
+    let Some(provided) = headers.get(IPC_TOKEN_HEADER).and_then(|v| v.to_str().ok()) else {
         return Err(StatusCode::UNAUTHORIZED);
     };
     if !constant_time_eq(provided.trim(), expected_token) {
@@ -53,40 +48,44 @@ fn verify_ipc_request(headers: &HeaderMap, expected_token: &str) -> Result<(), S
     Ok(())
 }
 
-async fn get_status(State(st): State<ServerState>, headers: HeaderMap) -> Response {
-    if let Err(code) = verify_ipc_request(&headers, &st.token) {
+async fn ipc_auth_middleware(
+    State(st): State<ServerState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if let Err(code) = verify_ipc_request(req.headers(), &st.token) {
         return code.into_response();
     }
+    next.run(req).await
+}
+
+async fn get_status(State(st): State<ServerState>) -> Response {
     Json(st.controller.snapshot()).into_response()
 }
 
 async fn post_command(
     State(st): State<ServerState>,
-    headers: HeaderMap,
     Json(cmd): Json<DaemonCommand>,
 ) -> Response {
-    if let Err(code) = verify_ipc_request(&headers, &st.token) {
-        return code.into_response();
+    match st.controller.execute(cmd).await {
+        Ok(()) => Json(st.controller.snapshot()).into_response(),
+        Err(msg) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": msg }))).into_response(),
     }
-    st.controller.execute(cmd).await;
-    Json(st.controller.snapshot()).into_response()
 }
 
 async fn get_events(
     State(st): State<ServerState>,
-    headers: HeaderMap,
-) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, StatusCode> {
-    verify_ipc_request(&headers, &st.token)?;
-
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let initial = st.controller.snapshot();
-    let rx = st.controller.subscribe();
+    let rx_snap = st.controller.subscribe();
+    let rx_pos = st.controller.subscribe_position();
 
     let initial_stream = stream::once(async move {
         let data = serde_json::to_string(&initial).unwrap_or_default();
         Ok::<Event, Infallible>(Event::default().data(data))
     });
 
-    let live_stream = BroadcastStream::new(rx).filter_map(|msg| match msg {
+    let snap_stream = BroadcastStream::new(rx_snap).filter_map(|msg| match msg {
         Ok(snap) => {
             let data = serde_json::to_string(&snap).unwrap_or_default();
             Some(Ok::<Event, Infallible>(Event::default().data(data)))
@@ -94,14 +93,23 @@ async fn get_events(
         Err(_) => None,
     });
 
-    Ok(Sse::new(initial_stream.chain(live_stream))
-        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping")))
+    let pos_stream = BroadcastStream::new(rx_pos).filter_map(|msg| match msg {
+        Ok(tick) => {
+            let data = serde_json::to_string(&tick).unwrap_or_default();
+            Some(Ok::<Event, Infallible>(
+                Event::default().event("position").data(data),
+            ))
+        }
+        Err(_) => None,
+    });
+
+    let merged = futures_util::stream::select(snap_stream, pos_stream);
+
+    Sse::new(initial_stream.chain(merged))
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping"))
 }
 
-async fn get_current_artwork(State(st): State<ServerState>, headers: HeaderMap) -> Response {
-    if let Err(code) = verify_ipc_request(&headers, &st.token) {
-        return code.into_response();
-    }
+async fn get_current_artwork(State(st): State<ServerState>) -> Response {
     match st.controller.get_current_artwork().await {
         Some((bytes, ct)) => {
             let mut resp = Response::new(axum::body::Body::from(bytes));
@@ -117,6 +125,7 @@ async fn get_current_artwork(State(st): State<ServerState>, headers: HeaderMap) 
 }
 
 pub async fn run_ipc_server(
+    listener: tokio::net::TcpListener,
     controller: Arc<PlayerController>,
     token: String,
 ) -> anyhow::Result<()> {
@@ -130,11 +139,16 @@ pub async fn run_ipc_server(
         .route("/command", post(post_command))
         .route("/events", get(get_events))
         .route("/artwork/current", get(get_current_artwork))
+        .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            ipc_auth_middleware,
+        ))
         .with_state(state);
 
-    let addr: SocketAddr = format!("{DAEMON_IPC_HOST}:{DAEMON_IPC_PORT}").parse()?;
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    info!("YTM Desktop hardened localhost IPC listening on http://{addr}");
+    if let Ok(addr) = listener.local_addr() {
+        info!("YTM Desktop hardened localhost IPC listening on http://{addr}");
+    }
     axum::serve(listener, app).await?;
     Ok(())
 }

@@ -1,16 +1,17 @@
 use crate::models::{
-    AccountInfo, AlbumRef, ArtistDetail, ArtistRef, AudioQuality, HomeFeed, HomeShelf, LikeStatus,
-    LyricLine, LyricsResult, MoodPill, PlaylistDetail, PlaylistSummary, SearchResults,
-    SearchSection, ShelfItem, StreamInfo, Track, UpNextResult,
+    is_valid_video_id, AccountInfo, AlbumRef, ArtistDetail, ArtistRef, AudioQuality, HomeFeed,
+    HomeShelf, LikeStatus, LyricLine, LyricsResult, MoodPill, PlaylistDetail, PlaylistSummary,
+    SearchResults, SearchSection, ShelfItem, StreamInfo, Track, UpNextResult,
 };
 use crate::secrets::GoogleAuthSession;
 use anyhow::{anyhow, Context, Result};
 use chrono::Utc;
+use parking_lot::RwLock;
 use reqwest::header::{HeaderMap, HeaderValue, COOKIE, ORIGIN, REFERER, USER_AGENT};
 use serde_json::{json, Value};
 use sha1::{Digest, Sha1};
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 const YTM_ORIGIN: &str = "https://music.youtube.com";
 const YTM_API_BASE: &str = "https://music.youtube.com/youtubei/v1";
@@ -36,23 +37,35 @@ fn shared_http_client() -> &'static reqwest::Client {
 #[derive(Clone)]
 pub struct InnerTubeClient {
     http: reqwest::Client,
-    auth: Option<GoogleAuthSession>,
+    auth: Arc<RwLock<Option<GoogleAuthSession>>>,
+    auth_epoch: Option<u64>,
 }
 
 impl InnerTubeClient {
     pub fn new(auth: Option<GoogleAuthSession>) -> Result<Self> {
         Ok(Self {
             http: shared_http_client().clone(),
-            auth,
+            auth: Arc::new(RwLock::new(auth)),
+            auth_epoch: None,
+        })
+    }
+
+    pub fn from_vault() -> Result<Self> {
+        let (epoch, auth) = crate::secrets::load_auth_session_with_epoch()
+            .unwrap_or((0, None));
+        Ok(Self {
+            http: shared_http_client().clone(),
+            auth: Arc::new(RwLock::new(auth)),
+            auth_epoch: Some(epoch),
         })
     }
 
     pub fn is_authenticated(&self) -> bool {
-        self.auth.as_ref().is_some_and(|a| a.is_valid())
+        self.auth.read().as_ref().is_some_and(|a| a.is_valid())
     }
 
-    pub fn auth_session(&self) -> Option<&GoogleAuthSession> {
-        self.auth.as_ref()
+    pub fn auth_session(&self) -> Option<GoogleAuthSession> {
+        self.auth.read().clone()
     }
 
     fn web_remix_context(&self) -> Value {
@@ -87,7 +100,7 @@ impl InnerTubeClient {
             HeaderValue::from_static(WEB_REMIX_CLIENT_VERSION),
         );
 
-        if let Some(auth) = &self.auth {
+        if let Some(auth) = self.auth.read().as_ref() {
             if auth.is_valid() {
                 let cookie_str = auth.cookie_header();
                 if let Ok(val) = HeaderValue::from_str(&cookie_str) {
@@ -133,41 +146,38 @@ impl InnerTubeClient {
             .json(&body)
             .send()
             .await
-            .with_context(|| format!("InnerTube request failed: {endpoint}"))?;
+            .map_err(|e| anyhow!("InnerTube request failed ({endpoint}): {}", e.without_url()))?;
 
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
+            let snippet: String = text.chars().take(280).collect();
             return Err(anyhow!(
-                "InnerTube {endpoint} returned HTTP {status}: {}",
-                &text[..text.len().min(280)]
+                "InnerTube {endpoint} returned HTTP {status}: {snippet}"
             ));
         }
 
         // Persist any rotated session cookies (SIDCC, __Secure-1PSIDCC, __Secure-3PSIDCC, etc.)
-        if let Some(ref auth) = self.auth {
-            let mut updated = auth.clone();
-            let mut changed = false;
+        // under a cross-process vault lock and update in-memory cookies immediately.
+        if let Some(epoch) = self.auth_epoch {
+            let mut rotated: Vec<(String, String)> = Vec::new();
             for hv in resp.headers().get_all(reqwest::header::SET_COOKIE) {
                 if let Ok(raw) = hv.to_str() {
                     if let Some(pair) = raw.split(';').next() {
                         if let Some((name, val)) = pair.split_once('=') {
                             let name = name.trim();
                             let val = val.trim();
-                            if !val.is_empty()
-                                && updated.cookies.contains_key(name)
-                                && updated.cookies.get(name).map(|s| s.as_str()) != Some(val)
-                            {
-                                updated.cookies.insert(name.to_string(), val.to_string());
-                                changed = true;
+                            if !name.is_empty() && !val.is_empty() {
+                                rotated.push((name.to_string(), val.to_string()));
                             }
                         }
                     }
                 }
             }
-            if changed {
-                updated.updated_at = Utc::now().to_rfc3339();
-                let _ = crate::secrets::save_auth_session(&updated);
+            if !rotated.is_empty() {
+                if let Ok(Some(merged)) = crate::secrets::merge_rotated_cookies(epoch, &rotated) {
+                    *self.auth.write() = Some(merged);
+                }
             }
         }
 
@@ -179,7 +189,7 @@ impl InnerTubeClient {
     }
 
     pub async fn get_account_info(&self) -> Result<AccountInfo> {
-        let Some(auth) = &self.auth else {
+        let Some(auth) = self.auth.read().clone() else {
             return Ok(AccountInfo::default());
         };
         if !auth.is_valid() {
@@ -766,23 +776,55 @@ impl InnerTubeClient {
         video_id: &str,
         set_video_id: &str,
     ) -> Result<()> {
-        if !self.is_authenticated() {
-            return Err(anyhow!("Sign in with your Google account to edit playlists"));
-        }
-        let pid = playlist_id.strip_prefix("VL").unwrap_or(playlist_id);
-        self.post_endpoint(
-            "browse/edit_playlist",
-            json!({
-                "playlistId": pid,
-                "actions": [{
-                    "action": "ACTION_REMOVE_VIDEO",
-                    "removedVideoId": video_id,
-                    "setVideoId": set_video_id
-                }]
-            }),
+        self.remove_many_from_playlist(
+            playlist_id,
+            &[(video_id.to_string(), set_video_id.to_string())],
         )
         .await?;
         Ok(())
+    }
+
+    pub async fn remove_many_from_playlist(
+        &self,
+        playlist_id: &str,
+        items: &[(String, String)],
+    ) -> Result<usize> {
+        if !self.is_authenticated() {
+            return Err(anyhow!("Sign in with your Google account to edit playlists"));
+        }
+        let valid: Vec<(&str, &str)> = items
+            .iter()
+            .filter(|(vid, svid)| is_valid_video_id(vid) && !svid.trim().is_empty())
+            .map(|(vid, svid)| (vid.as_str(), svid.as_str()))
+            .collect();
+        if valid.is_empty() {
+            return Ok(0);
+        }
+        let pid = playlist_id.strip_prefix("VL").unwrap_or(playlist_id);
+        let mut removed = 0usize;
+        // Batch up to 50 removals per browse/edit_playlist request
+        for chunk in valid.chunks(50) {
+            let actions: Vec<Value> = chunk
+                .iter()
+                .map(|(vid, svid)| {
+                    json!({
+                        "action": "ACTION_REMOVE_VIDEO",
+                        "removedVideoId": vid,
+                        "setVideoId": svid
+                    })
+                })
+                .collect();
+            self.post_endpoint(
+                "browse/edit_playlist",
+                json!({
+                    "playlistId": pid,
+                    "actions": actions
+                }),
+            )
+            .await?;
+            removed += chunk.len();
+        }
+        Ok(removed)
     }
 
     pub async fn set_artist_subscription(&self, channel_id: &str, subscribe: bool) -> Result<()> {
@@ -799,13 +841,14 @@ impl InnerTubeClient {
         Ok(())
     }
 
-    /// Pure-Rust ultra-fast (~200ms) IOS `itag 140` head fetch: resolves the direct URL
-    /// via warm HTTP/2 and downloads the first 1 MB (~64 seconds of 128kbps AAC) immediately
-    /// so playback starts at Spotify speed while the full bit-identical file finishes in background.
+    /// Pure-Rust ultra-fast (~200ms) IOS head fetch: resolves the direct URL
+    /// via warm HTTP/2 and downloads the first 1 MB immediately so playback starts
+    /// at Spotify speed while the exact same itag finishes downloading in background.
     pub async fn fetch_ios_instant_head(
         &self,
         video_id: &str,
-    ) -> Result<(Vec<u8>, u64, StreamInfo)> {
+        quality: &AudioQuality,
+    ) -> Result<(Vec<u8>, u64, u64, StreamInfo)> {
         const IOS_UA: &str =
             "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)";
 
@@ -833,7 +876,8 @@ impl InnerTubeClient {
             .header(USER_AGENT, IOS_UA)
             .json(&body)
             .send()
-            .await?;
+            .await
+            .map_err(|e| anyhow!("IOS player request failed: {}", e.without_url()))?;
 
         if !resp.status().is_success() {
             return Err(anyhow!("IOS player HTTP {}", resp.status()));
@@ -852,11 +896,24 @@ impl InnerTubeClient {
             .and_then(|v| v.as_array())
             .ok_or_else(|| anyhow!("No adaptiveFormats in IOS response"))?;
 
-        // Specifically pick itag 140 (bit-identical to `yt-dlp --fixup never -f 140`)
-        let fmt = formats
+        let preferred_itags: &[u64] = match quality {
+            AudioQuality::Low => &[139, 140],
+            AudioQuality::Normal => &[140],
+            AudioQuality::High => &[141, 140],
+        };
+
+        let (matched_itag, fmt) = preferred_itags
             .iter()
-            .find(|f| f.get("itag").and_then(|v| v.as_u64()) == Some(140) && f.get("url").is_some())
-            .ok_or_else(|| anyhow!("No direct itag 140 URL in IOS response"))?;
+            .find_map(|&itag| {
+                formats
+                    .iter()
+                    .find(|f| {
+                        f.get("itag").and_then(|v| v.as_u64()) == Some(itag)
+                            && f.get("url").is_some()
+                    })
+                    .map(|f| (itag, f))
+            })
+            .ok_or_else(|| anyhow!("No direct AAC MP4 format in IOS response"))?;
 
         let url = fmt
             .get("url")
@@ -865,7 +922,11 @@ impl InnerTubeClient {
 
         let total_len = fmt
             .get("contentLength")
-            .and_then(|v| v.as_str().and_then(|s| s.parse::<u64>().ok()).or_else(|| v.as_u64()))
+            .and_then(|v| {
+                v.as_str()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .or_else(|| v.as_u64())
+            })
             .or_else(|| {
                 url.split(&['?', '&'][..])
                     .find_map(|kv| kv.strip_prefix("clen="))
@@ -882,7 +943,8 @@ impl InnerTubeClient {
             .get(&head_url)
             .header(USER_AGENT, IOS_UA)
             .send()
-            .await?;
+            .await
+            .map_err(|e| anyhow!("IOS head range request failed: {}", e.without_url()))?;
         if !head_resp.status().is_success() {
             return Err(anyhow!("IOS head range HTTP {}", head_resp.status()));
         }
@@ -895,19 +957,24 @@ impl InnerTubeClient {
             .get("averageBitrate")
             .or_else(|| fmt.get("bitrate"))
             .and_then(|v| v.as_u64())
-            .unwrap_or(128_000);
+            .unwrap_or(match matched_itag {
+                141 => 256_000,
+                139 => 48_000,
+                _ => 128_000,
+            });
         let sample_rate = fmt
             .get("audioSampleRate")
-            .and_then(|v| v.as_str().and_then(|s| s.parse().ok()).or_else(|| v.as_u64()))
+            .and_then(|v| {
+                v.as_str()
+                    .and_then(|s| s.parse().ok())
+                    .or_else(|| v.as_u64())
+            })
             .unwrap_or(44100) as u32;
         let duration_secs = fmt
             .get("approxDurationMs")
             .and_then(|v| v.as_str().and_then(|s| s.parse::<f64>().ok()))
             .map(|ms| ms / 1000.0);
-        let loudness_db = json
-            .pointer("/playerConfig/audioConfig/loudnessDb")
-            .and_then(|v| v.as_f64())
-            .map(|f| f as f32);
+        let loudness_db = extract_loudness_db(fmt, &json);
 
         let stream_info = StreamInfo {
             video_id: video_id.to_string(),
@@ -923,16 +990,16 @@ impl InnerTubeClient {
             user_agent: None,
         };
 
-        Ok((head_bytes, total_len, stream_info))
+        Ok((head_bytes, total_len, matched_itag, stream_info))
     }
 
     /// Fast direct InnerTube `player` resolution attempting mobile/embedded profiles that return direct audio/mp4 URLs.
+    /// Intentionally sent without web session cookies to avoid mixing web cookies with mobile client identities.
     pub async fn resolve_direct_audio_stream(
         &self,
         video_id: &str,
         quality: &AudioQuality,
     ) -> Result<StreamInfo> {
-        // Try client profiles ordered by direct un-ciphered M4A/AAC reliability
         let profiles: &[(&str, &str, &str, &str)] = &[
             (
                 "IOS_MUSIC",
@@ -957,7 +1024,7 @@ impl InnerTubeClient {
         let mut last_err = anyhow!("No playable audio stream returned by InnerTube");
 
         for (client_name, client_version, client_id, ua) in profiles {
-            let mut headers = self.build_headers()?;
+            let mut headers = HeaderMap::new();
             headers.insert(USER_AGENT, HeaderValue::from_str(ua)?);
             headers.insert("X-YouTube-Client-Name", HeaderValue::from_str(client_id)?);
             headers.insert(
@@ -983,7 +1050,7 @@ impl InnerTubeClient {
             let resp = match self.http.post(&url).headers(headers).json(&body).send().await {
                 Ok(r) => r,
                 Err(e) => {
-                    last_err = e.into();
+                    last_err = anyhow!("InnerTube player ({client_name}): {}", e.without_url());
                     continue;
                 }
             };
@@ -1012,7 +1079,10 @@ impl InnerTubeClient {
                 continue;
             }
 
-            if let Some(stream) = select_best_audio_format(video_id, &json, quality, "innertube") {
+            if let Some(mut stream) =
+                select_best_audio_format(video_id, &json, quality, "innertube")
+            {
+                stream.user_agent = Some((*ua).to_string());
                 return Ok(stream);
             }
             last_err = anyhow!("{client_name}: no direct audio/mp4 format available");
@@ -1020,6 +1090,27 @@ impl InnerTubeClient {
 
         Err(last_err)
     }
+}
+
+fn extract_loudness_db(fmt: &Value, player_json: &Value) -> Option<f32> {
+    fmt.get("loudnessDb")
+        .and_then(|v| v.as_f64())
+        .or_else(|| {
+            fmt.get("trackAbsoluteLoudnessLkfs")
+                .and_then(|v| v.as_f64())
+                .map(|lkfs| lkfs + 14.0)
+        })
+        .or_else(|| {
+            player_json
+                .pointer("/playerConfig/audioConfig/loudnessDb")
+                .and_then(|v| v.as_f64())
+        })
+        .or_else(|| {
+            player_json
+                .pointer("/playerConfig/audioConfig/perceptualLoudnessDb")
+                .and_then(|v| v.as_f64())
+        })
+        .map(|f| f as f32)
 }
 
 fn select_best_audio_format(
@@ -1032,14 +1123,13 @@ fn select_best_audio_format(
         .pointer("/streamingData/adaptiveFormats")
         .and_then(|v| v.as_array())?;
 
-    let loudness_db = player_json
-        .pointer("/playerConfig/audioConfig/loudnessDb")
-        .and_then(|v| v.as_f64())
-        .map(|f| f as f32);
-
     let expires_in = player_json
         .pointer("/streamingData/expiresInSeconds")
-        .and_then(|v| v.as_str().and_then(|s| s.parse::<i64>().ok()).or_else(|| v.as_i64()))
+        .and_then(|v| {
+            v.as_str()
+                .and_then(|s| s.parse::<i64>().ok())
+                .or_else(|| v.as_i64())
+        })
         .unwrap_or(18000);
 
     // Filter to direct-URL audio/mp4 (AAC-LC / itag 141, 140, 139) which symphonia decodes natively in pure Rust
@@ -1062,12 +1152,17 @@ fn select_best_audio_format(
             .unwrap_or(128_000);
         let sample_rate = fmt
             .get("audioSampleRate")
-            .and_then(|v| v.as_str().and_then(|s| s.parse().ok()).or_else(|| v.as_u64()))
+            .and_then(|v| {
+                v.as_str()
+                    .and_then(|s| s.parse().ok())
+                    .or_else(|| v.as_u64())
+            })
             .unwrap_or(44100) as u32;
         let duration_secs = fmt
             .get("approxDurationMs")
             .and_then(|v| v.as_str().and_then(|s| s.parse::<f64>().ok()))
             .map(|ms| ms / 1000.0);
+        let loudness_db = extract_loudness_db(fmt, player_json);
 
         candidates.push((
             bitrate,
@@ -1115,7 +1210,7 @@ fn search_filter_params(filter: &str) -> Option<&'static str> {
 }
 
 pub fn normalize_playlist_browse_id(id: &str) -> String {
-    if id.starts_with("VL") || id.starts_with("MPREb_") || id.starts_with("OLAK5uy_") || id.starts_with("FEmusic_") {
+    if id.starts_with("VL") || id.starts_with("MPREb_") || id.starts_with("FEmusic_") {
         id.to_string()
     } else {
         format!("VL{id}")
@@ -1721,42 +1816,96 @@ fn parse_artists_from_runs(val: Option<&Value>) -> Vec<ArtistRef> {
     let Some(val) = val else {
         return Vec::new();
     };
-    let mut out = Vec::new();
-    if let Some(runs) = val.get("runs").and_then(|v| v.as_array()) {
-        for run in runs {
-            let text = run
-                .get("text")
+    let Some(runs) = val.get("runs").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+
+    // First pass: prefer runs explicitly linked to artist channels
+    let mut linked = Vec::new();
+    for run in runs {
+        let text = run
+            .get("text")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .trim();
+        if text.is_empty() {
+            continue;
+        }
+        if let Some(bid) = run
+            .pointer("/navigationEndpoint/browseEndpoint/browseId")
+            .and_then(|v| v.as_str())
+        {
+            let page_type = run
+                .pointer("/navigationEndpoint/browseEndpoint/browseEndpointContextSupportedConfigs/browseEndpointContextMusicConfig/pageType")
                 .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .trim();
-            if text.is_empty()
-                || text == "•"
-                || text == ","
-                || text == "&"
-                || text.eq_ignore_ascii_case("Song")
-                || text.eq_ignore_ascii_case("Video")
-                || text.contains("views")
-                || text.contains("plays")
-                || parse_duration_secs(text).is_some()
-            {
-                continue;
-            }
-            let bid = run
-                .pointer("/navigationEndpoint/browseEndpoint/browseId")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            if let Some(ref b) = bid {
-                if b.starts_with("MPREb_") {
-                    continue;
+                .unwrap_or_default();
+            if page_type.contains("ARTIST") || bid.starts_with("UC") || bid.starts_with("MPLA") {
+                linked.push(ArtistRef {
+                    name: text.to_string(),
+                    browse_id: Some(bid.to_string()),
+                });
+                if linked.len() >= 3 {
+                    break;
                 }
             }
-            out.push(ArtistRef {
-                name: text.to_string(),
-                browse_id: bid,
-            });
-            if out.len() >= 3 {
+        }
+    }
+    if !linked.is_empty() {
+        return linked;
+    }
+
+    // Fallback pass: take runs before the first metadata separator (•) after an artist is found
+    let mut out = Vec::new();
+    for run in runs {
+        let text = run
+            .get("text")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .trim();
+        if text == "•" {
+            if !out.is_empty() {
                 break;
             }
+            continue;
+        }
+        let lower = text.to_lowercase();
+        let is_year = text.len() == 4
+            && text.bytes().all(|b| b.is_ascii_digit())
+            && text
+                .parse::<u32>()
+                .is_ok_and(|y| (1900..=2100).contains(&y));
+        if text.is_empty()
+            || text == ","
+            || text == "&"
+            || lower == "song"
+            || lower == "video"
+            || lower == "album"
+            || lower == "ep"
+            || lower == "single"
+            || lower.contains("views")
+            || lower.contains("plays")
+            || lower.contains("likes")
+            || lower.contains("subscriber")
+            || is_year
+            || parse_duration_secs(text).is_some()
+        {
+            continue;
+        }
+        let bid = run
+            .pointer("/navigationEndpoint/browseEndpoint/browseId")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        if let Some(ref b) = bid {
+            if b.starts_with("MPREb_") {
+                continue;
+            }
+        }
+        out.push(ArtistRef {
+            name: text.to_string(),
+            browse_id: bid,
+        });
+        if out.len() >= 3 {
+            break;
         }
     }
     out
@@ -1825,6 +1974,21 @@ fn extract_best_thumbnail(val: &Value) -> Option<String> {
 }
 
 fn find_continuation_token(val: &Value) -> Option<String> {
+    // Playlist & continuation responses return tokens inside continuationItemRenderer
+    // (preferring the playlist shelf / appended actions over unrelated sidebar sections).
+    let preferred_roots = [
+        find_key(val, "musicPlaylistShelfRenderer"),
+        val.get("onResponseReceivedActions"),
+        Some(val),
+    ];
+    for root in preferred_roots.into_iter().flatten() {
+        if let Some(token) = find_key(root, "continuationItemRenderer")
+            .and_then(|c| c.pointer("/continuationEndpoint/continuationCommand/token"))
+            .and_then(|v| v.as_str())
+        {
+            return Some(token.to_string());
+        }
+    }
     find_key(val, "nextContinuationData")
         .and_then(|d| d.get("continuation"))
         .and_then(|v| v.as_str())
@@ -1872,5 +2036,94 @@ fn collect_by_key<'a>(val: &'a Value, key: &str, out: &mut Vec<&'a Value>) {
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_album_and_playlist_browse_ids() {
+        assert_eq!(normalize_playlist_browse_id("PL123"), "VLPL123");
+        assert_eq!(normalize_playlist_browse_id("OLAK5uy_abc"), "VLOLAK5uy_abc");
+        assert_eq!(normalize_playlist_browse_id("VLLM"), "VLLM");
+        assert_eq!(normalize_playlist_browse_id("MPREb_xyz"), "MPREb_xyz");
+    }
+
+    #[test]
+    fn finds_modern_playlist_continuation_token() {
+        let resp = json!({
+            "contents": {
+                "musicPlaylistShelfRenderer": {
+                    "contents": [
+                        {
+                            "continuationItemRenderer": {
+                                "continuationEndpoint": {
+                                    "continuationCommand": {
+                                        "token": "PLAYLIST_PAGE_2"
+                                    }
+                                }
+                            }
+                        }
+                    ]
+                }
+            },
+            "other": {
+                "nextContinuationData": { "continuation": "UNRELATED_SHELF" }
+            }
+        });
+        assert_eq!(
+            find_continuation_token(&resp).as_deref(),
+            Some("PLAYLIST_PAGE_2")
+        );
+    }
+
+    #[test]
+    fn extracts_per_format_loudness_db() {
+        let player = json!({
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "url": "https://example.invalid/audio.m4a",
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "bitrate": 128000,
+                        "loudnessDb": 2.35
+                    }
+                ]
+            }
+        });
+        let info = select_best_audio_format("dQw4w9WgXcQ", &player, &AudioQuality::High, "test")
+            .expect("should pick format");
+        assert_eq!(info.loudness_db, Some(2.35));
+    }
+
+    #[test]
+    fn filters_years_and_likes_out_of_artists() {
+        let byline = json!({
+            "runs": [
+                { "text": "Pink Floyd" },
+                { "text": " • " },
+                { "text": "The Dark Side of the Moon" },
+                { "text": " • " },
+                { "text": "1973" }
+            ]
+        });
+        let artists = parse_artists_from_runs(Some(&byline));
+        assert_eq!(artists.len(), 1);
+        assert_eq!(artists[0].name, "Pink Floyd");
+
+        let views_likes = json!({
+            "runs": [
+                { "text": "Queen" },
+                { "text": " • " },
+                { "text": "2.1B views" },
+                { "text": " • " },
+                { "text": "14M likes" }
+            ]
+        });
+        let artists2 = parse_artists_from_runs(Some(&views_likes));
+        assert_eq!(artists2.len(), 1);
+        assert_eq!(artists2[0].name, "Queen");
     }
 }

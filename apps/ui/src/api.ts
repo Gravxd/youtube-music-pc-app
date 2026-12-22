@@ -88,6 +88,10 @@ export const api = {
     invoke<void>("add_to_playlist", { playlistId, videoId }),
   removeFromPlaylist: (playlistId: string, videoId: string, setVideoId: string) =>
     invoke<void>("remove_from_playlist", { playlistId, videoId, setVideoId }),
+  removeManyFromPlaylist: (
+    playlistId: string,
+    items: { video_id: string; set_video_id: string }[]
+  ) => invoke<number>("remove_many_from_playlist", { playlistId, items }),
   setArtistSubscription: (channelId: string, subscribe: boolean) =>
     invoke<void>("set_artist_subscription", { channelId, subscribe }),
 

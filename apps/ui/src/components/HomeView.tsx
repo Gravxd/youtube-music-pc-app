@@ -653,6 +653,7 @@ export function Modal({
 export function HomeView({
   route,
   account,
+  accountLoaded,
   currentVideoId,
   isPlaying,
   onNavigate,
@@ -662,6 +663,7 @@ export function HomeView({
 }: {
   route: Extract<Route, { name: "home" }>;
   account: AccountInfo;
+  accountLoaded: boolean;
   currentVideoId: string | null;
   isPlaying: boolean;
   onNavigate: (r: Route) => void;
@@ -680,13 +682,18 @@ export function HomeView({
     if (feed && feed.moods.length > 0) setMoods(feed.moods);
   }, [feed]);
 
-  // The cached feed belongs to the previous session once sign-in state changes
-  const signedIn = useRef(account.signed_in);
+  // Reload only on a real sign-in/sign-out after initial account hydration completes
+  const prevSignedIn = useRef<boolean | null>(null);
   useEffect(() => {
-    if (signedIn.current === account.signed_in) return;
-    signedIn.current = account.signed_in;
+    if (!accountLoaded) return;
+    if (prevSignedIn.current === null) {
+      prevSignedIn.current = account.signed_in;
+      return;
+    }
+    if (prevSignedIn.current === account.signed_in) return;
+    prevSignedIn.current = account.signed_in;
     reload();
-  }, [account.signed_in]);
+  }, [accountLoaded, account.signed_in]);
 
   const greeting = (() => {
     const h = new Date().getHours();
@@ -699,7 +706,17 @@ export function HomeView({
 
   return (
     <div className="p-6 space-y-6">
-      {account.signed_in ? (
+      {!accountLoaded ? (
+        <section className="rounded-2xl border border-white/[0.08] bg-[#111114] px-6 py-5 animate-pulse">
+          <div className="flex items-center gap-4">
+            <div className="w-12 h-12 rounded-full bg-surface-2 shrink-0" />
+            <div className="space-y-2 flex-1">
+              <div className="h-5 w-48 rounded bg-surface-2" />
+              <div className="h-3 w-72 rounded bg-surface-2" />
+            </div>
+          </div>
+        </section>
+      ) : account.signed_in ? (
         <section className="relative overflow-hidden rounded-2xl border border-white/[0.08] bg-[#111114] px-6 py-5">
           <div
             className="pointer-events-none absolute -top-24 -right-24 w-72 h-72 rounded-full opacity-20 blur-3xl"

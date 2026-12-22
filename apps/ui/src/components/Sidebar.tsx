@@ -1,4 +1,4 @@
-import React from "react";
+import React, { memo } from "react";
 import {
   Home,
   Compass,
@@ -15,7 +15,7 @@ import {
   Loader2,
 } from "lucide-react";
 import type { AccountInfo, PlaylistSummary, Route, UpdateState } from "../types";
-import { Artwork } from "./HomeView";
+import { Artwork, thumb } from "./HomeView";
 
 interface SidebarProps {
   route: Route;
@@ -30,7 +30,7 @@ interface SidebarProps {
   onStarGitHub: () => void;
 }
 
-export function Sidebar({
+export const Sidebar = memo(function Sidebar({
   route,
   playlists,
   account,
@@ -187,7 +187,7 @@ export function Sidebar({
                   </span>
                 ) : (
                   <Artwork
-                    src={pl.thumbnail_url}
+                    src={thumb(pl.thumbnail_url, 96)}
                     icon={ListMusic}
                     className="w-8 h-8 rounded shrink-0"
                   />
@@ -277,4 +277,4 @@ export function Sidebar({
       </div>
     </aside>
   );
-}
+});

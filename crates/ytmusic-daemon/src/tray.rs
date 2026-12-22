@@ -1,16 +1,17 @@
 use crate::player::{launch_ui_window, PlayerController};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use ytmusic_core::ipc::DaemonCommand;
 use tokio::runtime::Handle;
 use tracing::{info, warn};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIconBuilder, TrayIconEvent};
+use ytmusic_core::ipc::DaemonCommand;
 
-pub fn spawn_tray(controller: Arc<PlayerController>, rt: Handle) {
+pub fn spawn_tray(controller: Arc<PlayerController>, rt: Handle, shutdown: Arc<AtomicBool>) {
     std::thread::Builder::new()
         .name("ytmusic-tray".to_string())
         .spawn(move || {
-            if let Err(e) = run_tray_loop(controller, rt) {
+            if let Err(e) = run_tray_loop(controller, rt, shutdown) {
                 warn!("System tray could not initialize: {e}");
             }
         })
@@ -33,9 +34,7 @@ fn generate_tray_icon() -> Icon {
                 let mut g = 0x00u8;
                 let mut b = 0x33u8;
 
-                // Subtle white concentric ring
                 let in_ring = (9.2..=10.6).contains(&dist);
-                // White play triangle centered
                 let px = dx + 1.0;
                 let in_tri = (-3.5..=5.5).contains(&px) && dy.abs() <= (5.5 - px) * 0.62;
                 if in_ring || in_tri {
@@ -53,7 +52,11 @@ fn generate_tray_icon() -> Icon {
     Icon::from_rgba(rgba, w, h).expect("valid tray icon RGBA")
 }
 
-fn run_tray_loop(controller: Arc<PlayerController>, rt: Handle) -> anyhow::Result<()> {
+fn run_tray_loop(
+    controller: Arc<PlayerController>,
+    rt: Handle,
+    shutdown: Arc<AtomicBool>,
+) -> anyhow::Result<()> {
     let menu = Menu::new();
     let item_open = MenuItem::new("Open YTM Desktop", true, None);
     let item_play = MenuItem::new("Play / Pause", true, None);
@@ -90,7 +93,7 @@ fn run_tray_loop(controller: Arc<PlayerController>, rt: Handle) -> anyhow::Resul
             DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
         };
         let mut msg = MSG::default();
-        loop {
+        while !shutdown.load(Ordering::Relaxed) {
             unsafe {
                 while PeekMessageW(&mut msg, HWND(std::ptr::null_mut()), 0, 0, PM_REMOVE).as_bool() {
                     let _ = TranslateMessage(&msg);
@@ -102,16 +105,24 @@ fn run_tray_loop(controller: Arc<PlayerController>, rt: Handle) -> anyhow::Resul
                     launch_ui_window();
                 } else if ev.id == id_play {
                     let c = controller.clone();
-                    rt.spawn(async move { c.execute(DaemonCommand::TogglePlay).await });
+                    rt.spawn(async move {
+                        let _ = c.execute(DaemonCommand::TogglePlay).await;
+                    });
                 } else if ev.id == id_next {
                     let c = controller.clone();
-                    rt.spawn(async move { c.execute(DaemonCommand::Next).await });
+                    rt.spawn(async move {
+                        let _ = c.execute(DaemonCommand::Next).await;
+                    });
                 } else if ev.id == id_prev {
                     let c = controller.clone();
-                    rt.spawn(async move { c.execute(DaemonCommand::Previous).await });
+                    rt.spawn(async move {
+                        let _ = c.execute(DaemonCommand::Previous).await;
+                    });
                 } else if ev.id == id_quit {
                     let c = controller.clone();
-                    rt.spawn(async move { c.execute(DaemonCommand::Shutdown).await });
+                    rt.spawn(async move {
+                        let _ = c.execute(DaemonCommand::Shutdown).await;
+                    });
                 }
             }
             while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
@@ -125,8 +136,11 @@ fn run_tray_loop(controller: Arc<PlayerController>, rt: Handle) -> anyhow::Resul
 
     #[cfg(not(windows))]
     {
-        loop {
-            std::thread::sleep(std::time::Duration::from_secs(1));
+        while !shutdown.load(Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(200));
         }
     }
+
+    // `_tray` drops here, removing the notification icon cleanly on daemon exit
+    Ok(())
 }

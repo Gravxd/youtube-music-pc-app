@@ -1,11 +1,15 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { api } from "./api";
+import { compareVersions } from "./changelog";
+import { positionStore } from "./positionStore";
 import type {
   AccountInfo,
   AppConfig,
+  LikeStatus,
   PlayerSnapshot,
   PlaylistSummary,
+  PositionTick,
   Route,
   Track,
   UpdateState,
@@ -19,7 +23,7 @@ import { CommandPalette } from "./components/CommandPalette";
 import { HomeView } from "./components/HomeView";
 import { ExploreView } from "./components/ExploreView";
 import { SearchView } from "./components/SearchView";
-import { LibraryView } from "./components/LibraryView";
+import { CreatePlaylistModal, LibraryView } from "./components/LibraryView";
 import { PlaylistView } from "./components/PlaylistView";
 import { ArtistView } from "./components/ArtistView";
 import { EqModal } from "./components/EqModal";
@@ -47,6 +51,7 @@ const EMPTY_SNAPSHOT: PlayerSnapshot = {
   loudness_db: null,
   output_device: null,
   last_error: null,
+  error_seq: 0,
   queue_notice: null,
   revision: 0,
 };
@@ -70,9 +75,10 @@ function sameRoute(a: Route, b: Route): boolean {
 }
 
 export default function App() {
-  const [nav, setNav] = useState<{ stack: NavEntry[]; index: number }>({
+  const [nav, setNav] = useState<{ stack: NavEntry[]; index: number; pendingScroll: number | null }>({
     stack: [{ route: { name: "home" }, scrollTop: 0 }],
     index: 0,
+    pendingScroll: null,
   });
   const route = nav.stack[nav.index]?.route ?? { name: "home" };
   const mainRef = useRef<HTMLElement>(null);
@@ -80,6 +86,7 @@ export default function App() {
   const [snapshot, setSnapshot] = useState<PlayerSnapshot>(EMPTY_SNAPSHOT);
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [account, setAccount] = useState<AccountInfo>(EMPTY_ACCOUNT);
+  const [accountLoaded, setAccountLoaded] = useState(false);
   const [playlists, setPlaylists] = useState<PlaylistSummary[]>([]);
   const [appVersion, setAppVersion] = useState("0.1.0");
   const [previousVersion, setPreviousVersion] = useState<string | null>(null);
@@ -96,7 +103,14 @@ export default function App() {
   const [drawerTab, setDrawerTab] = useState<"queue" | "lyrics" | "related" | null>("queue");
   const [showEq, setShowEq] = useState(false);
   const [showPalette, setShowPalette] = useState(false);
+  const [creatingPlaylist, setCreatingPlaylist] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const [likeOverrides, setLikeOverrides] = useState<Record<string, LikeStatus>>({});
+  const [removedTrackEvent, setRemovedTrackEvent] = useState<{
+    playlistId: string;
+    setVideoId: string;
+    seq: number;
+  } | null>(null);
   const [ctxMenu, setCtxMenu] = useState<{
     x: number;
     y: number;
@@ -108,11 +122,46 @@ export default function App() {
     setToast(msg);
   }, []);
 
+  const applySnapshot = useCallback((next: PlayerSnapshot) => {
+    setSnapshot((prev) => {
+      // Preserve last known settings if daemon temporarily drops offline
+      if (!next.daemon_running) {
+        return { ...prev, daemon_running: false, is_playing: false, is_buffering: false };
+      }
+      // Reject stale out-of-order snapshots (allow reset when daemon restarts at low revision)
+      const daemonRestarted = !prev.daemon_running || (next.revision <= 3 && prev.revision > 10);
+      if (!daemonRestarted && next.revision < prev.revision) {
+        return prev;
+      }
+      positionStore.syncFromSnapshot(next);
+      return next;
+    });
+  }, []);
+
   useEffect(() => {
     if (!toast) return;
     const t = setTimeout(() => setToast(null), 3200);
     return () => clearTimeout(t);
   }, [toast]);
+
+  // Restore saved scroll position after route switches / back-forward navigation
+  useEffect(() => {
+    if (nav.pendingScroll === null) return;
+    const target = nav.pendingScroll;
+    let attempts = 0;
+    let rafId = 0;
+    const tryRestore = () => {
+      const el = mainRef.current;
+      if (!el) return;
+      el.scrollTop = target;
+      attempts += 1;
+      if (target > 0 && el.scrollTop < target - 20 && attempts < 18) {
+        rafId = requestAnimationFrame(tryRestore);
+      }
+    };
+    rafId = requestAnimationFrame(tryRestore);
+    return () => cancelAnimationFrame(rafId);
+  }, [nav.index, nav.pendingScroll]);
 
   const navigate = useCallback((next: Route) => {
     const curScroll = mainRef.current?.scrollTop ?? 0;
@@ -124,10 +173,7 @@ export default function App() {
         updatedStack[prev.index] = { ...updatedStack[prev.index], scrollTop: curScroll };
       }
       updatedStack.push({ route: next, scrollTop: 0 });
-      return { stack: updatedStack, index: updatedStack.length - 1 };
-    });
-    requestAnimationFrame(() => {
-      if (mainRef.current) mainRef.current.scrollTop = 0;
+      return { stack: updatedStack, index: updatedStack.length - 1, pendingScroll: 0 };
     });
   }, []);
 
@@ -138,11 +184,7 @@ export default function App() {
       const stack = [...prev.stack];
       stack[prev.index] = { ...stack[prev.index], scrollTop: curScroll };
       const nextIdx = prev.index - 1;
-      const targetScroll = stack[nextIdx]?.scrollTop ?? 0;
-      requestAnimationFrame(() => {
-        if (mainRef.current) mainRef.current.scrollTop = targetScroll;
-      });
-      return { stack, index: nextIdx };
+      return { stack, index: nextIdx, pendingScroll: stack[nextIdx]?.scrollTop ?? 0 };
     });
   }, []);
 
@@ -153,27 +195,40 @@ export default function App() {
       const stack = [...prev.stack];
       stack[prev.index] = { ...stack[prev.index], scrollTop: curScroll };
       const nextIdx = prev.index + 1;
-      const targetScroll = stack[nextIdx]?.scrollTop ?? 0;
-      requestAnimationFrame(() => {
-        if (mainRef.current) mainRef.current.scrollTop = targetScroll;
-      });
-      return { stack, index: nextIdx };
+      return { stack, index: nextIdx, pendingScroll: stack[nextIdx]?.scrollTop ?? 0 };
     });
   }, []);
 
-  const refreshPlaylists = useCallback(async (force = false) => {
-    try {
-      const list = await api.getLibraryPlaylists(force);
-      setPlaylists(list);
-    } catch {
-      setPlaylists([]);
-    }
+  const refreshPlaylists = useCallback(
+    async (force = false) => {
+      try {
+        const list = await api.getLibraryPlaylists(force);
+        setPlaylists(list);
+      } catch (err) {
+        if (force) {
+          notify(`Couldn't refresh playlists: ${String(err)}`);
+        }
+      }
+    },
+    [notify]
+  );
+
+  // Sync daemon's active track like status into shared likeOverrides
+  useEffect(() => {
+    const cur = snapshot.current_track;
+    if (!cur) return;
+    setLikeOverrides((prev) =>
+      prev[cur.video_id] === cur.like_status ? prev : { ...prev, [cur.video_id]: cur.like_status }
+    );
+  }, [snapshot.current_track?.video_id, snapshot.current_track?.like_status]);
+
+  const recordLikeOverride = useCallback((videoId: string, status: LikeStatus) => {
+    setLikeOverrides((prev) => ({ ...prev, [videoId]: status }));
   }, []);
 
   // Initial load + graceful window reveal + live daemon SSE bridge
   useEffect(() => {
     const bootStartedAt = performance.now();
-    // Reveal the already-sized, already-centered window on the first painted frame
     requestAnimationFrame(() => {
       requestAnimationFrame(() => {
         api.revealMainWindow().catch(() => {});
@@ -195,11 +250,17 @@ export default function App() {
 
     Promise.allSettled([
       api.getConfig().then(setConfig),
-      api.getPlayerSnapshot().then(setSnapshot),
-      api.getAccountInfo().then((acct) => {
-        setAccount(acct);
-        if (acct.signed_in) return refreshPlaylists(false);
-      }),
+      api.getPlayerSnapshot().then(applySnapshot),
+      api
+        .getAccountInfo()
+        .then((acct) => {
+          setAccount(acct);
+          setAccountLoaded(true);
+          if (acct.signed_in) return refreshPlaylists(false);
+        })
+        .catch(() => {
+          setAccountLoaded(true);
+        }),
     ]).finally(() => {
       window.clearTimeout(splashCeiling);
       dismissBootSplash();
@@ -214,9 +275,12 @@ export default function App() {
           const seen = localStorage.getItem(seenKey);
           if (!seen) {
             localStorage.setItem(seenKey, ver);
-          } else if (seen !== ver) {
+          } else if (compareVersions(ver, seen) > 0) {
             setPreviousVersion(seen);
             setChangelogOpen(true);
+            localStorage.setItem(seenKey, ver);
+          } else if (seen !== ver) {
+            // Silently sync stored version on downgrade without showing a "What's New" modal
             localStorage.setItem(seenKey, ver);
           }
         } catch {
@@ -228,18 +292,23 @@ export default function App() {
     api.getUpdateState().then(setUpdateState).catch(() => {});
 
     const unlistenSnap = listen<PlayerSnapshot>("daemon-snapshot", (ev) => {
-      setSnapshot(ev.payload);
+      applySnapshot(ev.payload);
+    });
+    const unlistenPos = listen<PositionTick>("daemon-position", (ev) => {
+      positionStore.updateTick(ev.payload);
     });
     const unlistenUpdate = listen<UpdateState>("update-state", (ev) => {
       setUpdateState(ev.payload);
     });
     const unlistenAuth = listen<AccountInfo>("auth-changed", (ev) => {
       setAccount(ev.payload);
+      setAccountLoaded(true);
       if (ev.payload.signed_in) {
         notify(`Signed in as ${ev.payload.name ?? "Google Account"}`);
         refreshPlaylists(true);
       } else {
         setPlaylists([]);
+        setLikeOverrides({});
         notify("Signed out");
       }
     });
@@ -249,17 +318,17 @@ export default function App() {
 
     return () => {
       unlistenSnap.then((u) => u()).catch(() => {});
+      unlistenPos.then((u) => u()).catch(() => {});
       unlistenUpdate.then((u) => u()).catch(() => {});
       unlistenAuth.then((u) => u()).catch(() => {});
       unlistenAuthErr.then((u) => u()).catch(() => {});
     };
-  }, [notify, refreshPlaylists]);
+  }, [applySnapshot, notify, refreshPlaylists]);
 
   // Apply accessibility / theme preferences to document root
   useEffect(() => {
     if (!config) return;
     const root = document.documentElement;
-    // 100% default = 18px root scale so cards, lists, and controls match Spotify's desktop footprint
     root.style.fontSize = `${(18 * (config.ui_scale || 1)).toFixed(2)}px`;
     const hex = (config.accent_color || "#ff0033").replace("#", "");
     root.style.setProperty("--ytm-accent", `#${hex}`);
@@ -274,12 +343,12 @@ export default function App() {
     root.classList.toggle("high-contrast", !!config.high_contrast_borders);
   }, [config]);
 
-  // Surface daemon playback errors and dynamic queue updates cleanly
+  // Surface daemon playback errors (using error_seq so repeated identical errors still toast)
   useEffect(() => {
     if (snapshot.last_error) {
       notify(snapshot.last_error);
     }
-  }, [snapshot.last_error, notify]);
+  }, [snapshot.error_seq, snapshot.last_error, notify]);
 
   useEffect(() => {
     if (snapshot.queue_notice) {
@@ -339,7 +408,7 @@ export default function App() {
       }
       if (!inInteractive && e.code === "Space") {
         e.preventDefault();
-        api.sendCommand({ type: "toggle_play" }).catch(() => {});
+        api.sendCommand({ type: "toggle_play" }).then(applySnapshot).catch(() => {});
       }
     };
     const onMouseUp = (e: MouseEvent) => {
@@ -364,26 +433,32 @@ export default function App() {
       window.removeEventListener("mouseup", onMouseUp);
       window.removeEventListener("auxclick", onAuxClick);
     };
-  }, [goBack, goForward, toggleSidebar]);
+  }, [applySnapshot, goBack, goForward, toggleSidebar]);
 
   const sendCmd = useCallback(
-    (cmd: Parameters<typeof api.sendCommand>[0]) => {
+    (cmd: Parameters<typeof api.sendCommand>[0]) =>
       api
         .sendCommand(cmd)
-        .then(setSnapshot)
-        .catch((err) => notify(String(err)));
-    },
-    [notify]
+        .then(applySnapshot)
+        .catch((err) => notify(String(err))),
+    [applySnapshot, notify]
   );
 
   const handlePlayTrack = useCallback(
     (track: Track, context?: Track[], startIndex?: number) => {
-      sendCmd({
+      void sendCmd({
         type: "play_track",
         track,
         context_tracks: context,
         start_index: startIndex,
       });
+    },
+    [sendCmd]
+  );
+
+  const handleStartRadio = useCallback(
+    (track: Track) => {
+      void sendCmd({ type: "start_radio", track });
     },
     [sendCmd]
   );
@@ -432,6 +507,52 @@ export default function App() {
     api.openExternalUrl(githubUrl).catch((e) => notify(String(e)));
   }, [githubUrl, notify]);
 
+  const handleToggleDrawer = useCallback((tab: "queue" | "lyrics") => {
+    setDrawerTab((cur) => (cur === tab ? null : tab));
+  }, []);
+
+  const handleCloseDrawer = useCallback(() => setDrawerTab(null), []);
+  const handleOpenEq = useCallback(() => setShowEq(true), []);
+  const handleOpenPalette = useCallback(() => setShowPalette(true), []);
+  const handleCreatePlaylist = useCallback(() => setCreatingPlaylist(true), []);
+  const handleTogglePlay = useCallback(() => void sendCmd({ type: "toggle_play" }), [sendCmd]);
+  const handleNext = useCallback(() => void sendCmd({ type: "next" }), [sendCmd]);
+  const handlePrev = useCallback(() => void sendCmd({ type: "previous" }), [sendCmd]);
+  const handleSeek = useCallback((position_secs: number) => void sendCmd({ type: "seek", position_secs }), [sendCmd]);
+  const handleVolume = useCallback((volume: number) => sendCmd({ type: "set_volume", volume }), [sendCmd]);
+  const handleToggleMute = useCallback(() => void sendCmd({ type: "toggle_mute" }), [sendCmd]);
+  const handleToggleShuffle = useCallback(() => void sendCmd({ type: "toggle_shuffle" }), [sendCmd]);
+  const handleCycleRepeat = useCallback(() => void sendCmd({ type: "cycle_repeat" }), [sendCmd]);
+  const handleToggleLike = useCallback(() => void sendCmd({ type: "toggle_like" }), [sendCmd]);
+  const handleDislike = useCallback(() => {
+    const cur = snapshot.current_track;
+    if (!cur) return;
+    const effective = likeOverrides[cur.video_id] ?? cur.like_status;
+    const next: LikeStatus = effective === "disliked" ? "indifferent" : "disliked";
+    void sendCmd({ type: "set_like_status", video_id: cur.video_id, status: next });
+  }, [likeOverrides, sendCmd, snapshot.current_track]);
+
+  const handlePlayQueueIndex = useCallback(
+    (index: number) => void sendCmd({ type: "play_queue_index", index }),
+    [sendCmd]
+  );
+  const handleRemoveQueueItem = useCallback(
+    (index: number) => void sendCmd({ type: "remove_from_queue", index }),
+    [sendCmd]
+  );
+  const handleMoveQueueItem = useCallback(
+    (from: number, to: number) => void sendCmd({ type: "move_queue_item", from, to }),
+    [sendCmd]
+  );
+  const handleClearQueue = useCallback(() => void sendCmd({ type: "clear_queue" }), [sendCmd]);
+  const handleToggleAutoplay = useCallback(
+    (enabled: boolean) => {
+      setConfig((prev) => (prev ? { ...prev, autoplay_radio: enabled } : prev));
+      void sendCmd({ type: "set_autoplay", enabled });
+    },
+    [sendCmd]
+  );
+
   const currentVideoId = snapshot.current_track?.video_id ?? null;
 
   return (
@@ -440,11 +561,12 @@ export default function App() {
         canGoBack={nav.index > 0}
         canGoForward={nav.index < nav.stack.length - 1}
         sidebarCollapsed={sidebarCollapsed}
+        searchQuery={route.name === "search" ? route.query ?? "" : undefined}
         onToggleSidebar={toggleSidebar}
         onBack={goBack}
         onForward={goForward}
         onNavigate={navigate}
-        onOpenPalette={() => setShowPalette(true)}
+        onOpenPalette={handleOpenPalette}
         account={account}
         onSignIn={handleSignIn}
         daemonRunning={snapshot.daemon_running}
@@ -459,7 +581,7 @@ export default function App() {
           updateState={updateState}
           collapsed={sidebarCollapsed}
           onNavigate={navigate}
-          onCreatePlaylist={() => navigate({ name: "library", tab: "playlists" })}
+          onCreatePlaylist={handleCreatePlaylist}
           onInstallUpdate={handleInstallUpdate}
           onStarGitHub={handleStarGitHub}
         />
@@ -469,6 +591,7 @@ export default function App() {
             <HomeView
               route={route}
               account={account}
+              accountLoaded={accountLoaded}
               currentVideoId={currentVideoId}
               isPlaying={snapshot.is_playing}
               onNavigate={navigate}
@@ -503,6 +626,8 @@ export default function App() {
               playlists={playlists}
               currentVideoId={currentVideoId}
               isPlaying={snapshot.is_playing}
+              likeOverrides={likeOverrides}
+              onLikeChanged={recordLikeOverride}
               onRefreshPlaylists={() => refreshPlaylists(true)}
               onNavigate={navigate}
               onPlayTrack={handlePlayTrack}
@@ -516,6 +641,9 @@ export default function App() {
               browseId={route.browseId}
               currentVideoId={currentVideoId}
               isPlaying={snapshot.is_playing}
+              likeOverrides={likeOverrides}
+              onLikeChanged={recordLikeOverride}
+              removedTrackEvent={removedTrackEvent}
               onNavigate={navigate}
               onPlayTrack={handlePlayTrack}
               onOpenContextMenu={handleOpenContextMenu}
@@ -531,6 +659,7 @@ export default function App() {
               isPlaying={snapshot.is_playing}
               onNavigate={navigate}
               onPlayTrack={handlePlayTrack}
+              onStartRadio={handleStartRadio}
               onOpenContextMenu={handleOpenContextMenu}
               onNotify={notify}
             />
@@ -548,6 +677,7 @@ export default function App() {
               account={account}
               appVersion={appVersion}
               updateState={updateState}
+              onTabChange={(tab) => navigate({ name: "settings", tab })}
               onSaveConfig={handleSaveConfig}
               onSignIn={handleSignIn}
               onSignOut={handleSignOut}
@@ -568,22 +698,14 @@ export default function App() {
             tab={drawerTab}
             snapshot={snapshot}
             onChangeTab={setDrawerTab}
-            onClose={() => setDrawerTab(null)}
-            onPlayQueueIndex={(index) =>
-              sendCmd({ type: "play_queue_index", index })
-            }
-            onRemoveQueueItem={(index) =>
-              sendCmd({ type: "remove_from_queue", index })
-            }
-            onMoveQueueItem={(from, to) =>
-              sendCmd({ type: "move_queue_item", from, to })
-            }
-            onClearQueue={() => sendCmd({ type: "clear_queue" })}
-            onToggleAutoplay={(enabled) =>
-              sendCmd({ type: "set_autoplay", enabled })
-            }
-            onPlayTrack={(t) => handlePlayTrack(t)}
-            onSeek={(position_secs) => sendCmd({ type: "seek", position_secs })}
+            onClose={handleCloseDrawer}
+            onPlayQueueIndex={handlePlayQueueIndex}
+            onRemoveQueueItem={handleRemoveQueueItem}
+            onMoveQueueItem={handleMoveQueueItem}
+            onClearQueue={handleClearQueue}
+            onToggleAutoplay={handleToggleAutoplay}
+            onPlayTrack={handlePlayTrack}
+            onSeek={handleSeek}
             onNavigate={navigate}
           />
         )}
@@ -591,34 +713,21 @@ export default function App() {
 
       <PlayerBar
         snapshot={snapshot}
+        likeOverride={currentVideoId ? likeOverrides[currentVideoId] : undefined}
         drawerTab={drawerTab}
         eqEnabled={!!config?.eq.enabled}
-        onToggleDrawer={(tab) =>
-          setDrawerTab((cur) => (cur === tab ? null : tab))
-        }
-        onOpenEq={() => setShowEq(true)}
-        onTogglePlay={() => sendCmd({ type: "toggle_play" })}
-        onNext={() => sendCmd({ type: "next" })}
-        onPrev={() => sendCmd({ type: "previous" })}
-        onSeek={(position_secs) => sendCmd({ type: "seek", position_secs })}
-        onVolume={(volume) => sendCmd({ type: "set_volume", volume })}
-        onToggleMute={() => sendCmd({ type: "toggle_mute" })}
-        onToggleShuffle={() => sendCmd({ type: "toggle_shuffle" })}
-        onCycleRepeat={() => sendCmd({ type: "cycle_repeat" })}
-        onToggleLike={() => sendCmd({ type: "toggle_like" })}
-        onDislike={() => {
-          if (snapshot.current_track) {
-            const next =
-              snapshot.current_track.like_status === "disliked"
-                ? "indifferent"
-                : "disliked";
-            sendCmd({
-              type: "set_like_status",
-              video_id: snapshot.current_track.video_id,
-              status: next,
-            });
-          }
-        }}
+        onToggleDrawer={handleToggleDrawer}
+        onOpenEq={handleOpenEq}
+        onTogglePlay={handleTogglePlay}
+        onNext={handleNext}
+        onPrev={handlePrev}
+        onSeek={handleSeek}
+        onVolume={handleVolume}
+        onToggleMute={handleToggleMute}
+        onToggleShuffle={handleToggleShuffle}
+        onCycleRepeat={handleCycleRepeat}
+        onToggleLike={handleToggleLike}
+        onDislike={handleDislike}
         onNavigate={navigate}
       />
 
@@ -627,6 +736,17 @@ export default function App() {
           config={config}
           onClose={() => setShowEq(false)}
           onSaveConfig={handleSaveConfig}
+        />
+      )}
+
+      {creatingPlaylist && (
+        <CreatePlaylistModal
+          onClose={() => setCreatingPlaylist(false)}
+          onCreated={(title) => {
+            setCreatingPlaylist(false);
+            notify(`Created "${title}"`);
+            void refreshPlaylists(true);
+          }}
         />
       )}
 
@@ -643,9 +763,9 @@ export default function App() {
           playlists={playlists}
           onClose={() => setShowPalette(false)}
           onNavigate={navigate}
-          onOpenEq={() => setShowEq(true)}
-          onTogglePlay={() => sendCmd({ type: "toggle_play" })}
-          onNext={() => sendCmd({ type: "next" })}
+          onOpenEq={handleOpenEq}
+          onTogglePlay={handleTogglePlay}
+          onNext={handleNext}
         />
       )}
 
@@ -654,23 +774,31 @@ export default function App() {
           x={ctxMenu.x}
           y={ctxMenu.y}
           track={ctxMenu.track}
+          likeStatus={likeOverrides[ctxMenu.track.video_id]}
           playlistId={ctxMenu.playlistId}
           playlists={playlists}
           onClose={() => setCtxMenu(null)}
           onPlayNow={(t) => handlePlayTrack(t)}
           onPlayNext={(t) =>
-            sendCmd({ type: "add_to_queue", track: t, play_next: true })
+            void sendCmd({ type: "add_to_queue", track: t, play_next: true })
           }
           onAddToQueue={(t) =>
-            sendCmd({ type: "add_to_queue", track: t, play_next: false })
+            void sendCmd({ type: "add_to_queue", track: t, play_next: false })
           }
-          onStartRadio={(t) => handlePlayTrack(t)}
+          onStartRadio={handleStartRadio}
           onToggleLike={(t) => {
-            const next = t.like_status === "liked" ? "indifferent" : "liked";
+            const curStatus = likeOverrides[t.video_id] ?? t.like_status;
+            const next: LikeStatus = curStatus === "liked" ? "indifferent" : "liked";
+            recordLikeOverride(t.video_id, next);
             api
               .setLikeStatus(t.video_id, next)
-              .then(() => notify(next === "liked" ? "Added to Liked Songs" : "Removed like"))
-              .catch((e) => notify(String(e)));
+              .then(() =>
+                notify(next === "liked" ? "Added to Liked Songs" : "Removed like")
+              )
+              .catch((e) => {
+                recordLikeOverride(t.video_id, curStatus);
+                notify(String(e));
+              });
           }}
           onAddToPlaylist={(pid, vid) => {
             api
@@ -681,19 +809,37 @@ export default function App() {
           onRemoveFromPlaylist={(pid, vid, setVid) => {
             api
               .removeFromPlaylist(pid, vid, setVid)
-              .then(() => notify("Removed from playlist"))
+              .then(() => {
+                setRemovedTrackEvent((prev) => ({
+                  playlistId: pid,
+                  setVideoId: setVid,
+                  seq: (prev?.seq ?? 0) + 1,
+                }));
+                notify("Removed from playlist");
+              })
               .catch((e) => notify(String(e)));
           }}
           onNavigate={navigate}
           onCopyLink={(vid) => {
-            navigator.clipboard?.writeText(`https://music.youtube.com/watch?v=${vid}`);
-            notify("Copied YouTube Music link");
+            const url = `https://music.youtube.com/watch?v=${vid}`;
+            if (navigator.clipboard?.writeText) {
+              navigator.clipboard
+                .writeText(url)
+                .then(() => notify("Copied YouTube Music link"))
+                .catch(() => notify("Could not copy link to clipboard"));
+            } else {
+              notify("Clipboard unavailable");
+            }
           }}
         />
       )}
 
       {toast && (
-        <div className="fixed bottom-24 right-5 z-50 px-3.5 py-2 rounded-lg bg-surface-3 border border-white/[0.12] shadow-xl text-xs text-zinc-100 max-w-sm">
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-24 right-5 z-50 px-3.5 py-2 rounded-lg bg-surface-3 border border-white/[0.12] shadow-xl text-xs text-zinc-100 max-w-sm"
+        >
           {toast}
         </div>
       )}

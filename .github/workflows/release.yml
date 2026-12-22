@@ -22,28 +22,46 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
 
-      - name: Resolve Release Version
+      - name: Resolve and Validate Release Version
         id: meta
         shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          $tag = "${{ inputs.tag }}"
-          if (-not $tag -and "${{ github.ref_type }}" -eq "tag") {
-            $tag = "${{ github.ref_name }}"
+          $toml = Get-Content "Cargo.toml" -Raw
+          if ($toml -match '(?m)^version\s*=\s*"([^"]+)"') {
+            $cargoVer = $Matches[1]
+          } else {
+            throw "Could not read workspace version from Cargo.toml"
+          }
+
+          $tag = $env:INPUT_TAG
+          if (-not $tag -and $env:REF_TYPE -eq "tag") {
+            $tag = $env:REF_NAME
           }
           if (-not $tag) {
-            $toml = Get-Content "Cargo.toml" -Raw
-            if ($toml -match 'version\s*=\s*"([^"]+)"') {
-              $tag = "v$($Matches[1])"
-            } else {
-              throw "Could not read workspace version from Cargo.toml"
-            }
+            $tag = "v$cargoVer"
           }
           if (-not $tag.StartsWith("v")) { $tag = "v$tag" }
+
+          if ($tag -notmatch '^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
+            throw "Invalid release tag format: $tag"
+          }
           $ver = $tag.TrimStart("v")
+          if ($ver -ne $cargoVer) {
+            throw "Release tag version ($ver) does not match Cargo.toml workspace version ($cargoVer)"
+          }
+
+          $isPrerelease = if ($ver.Contains("-")) { "true" } else { "false" }
           "tag=$tag" >> $env:GITHUB_OUTPUT
           "ver=$ver" >> $env:GITHUB_OUTPUT
-          Write-Output "Building YTM Desktop $tag (version $ver)"
+          "prerelease=$isPrerelease" >> $env:GITHUB_OUTPUT
+          Write-Output "Building YTM Desktop $tag (version $ver, prerelease=$isPrerelease)"
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
@@ -55,12 +73,6 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: youtube-music-pc-app-release-win64
-
-      - name: Cache Frontend Dependencies
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
-        with:
-          path: apps/ui/node_modules
-          key: bun-win64-${{ hashFiles('apps/ui/bun.lock', 'apps/ui/package.json') }}
 
       - name: Build UI
         working-directory: apps/ui
@@ -76,9 +88,12 @@ jobs:
 
       - name: Package Single-Click Installer, Updater Zip & Manifest
         shell: pwsh
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          RELEASE_VER: ${{ steps.meta.outputs.ver }}
         run: |
-          $tag = "${{ steps.meta.outputs.tag }}"
-          $ver = "${{ steps.meta.outputs.ver }}"
+          $tag = $env:RELEASE_TAG
+          $ver = $env:RELEASE_VER
 
           New-Item -ItemType Directory -Force -Path "release-stage" | Out-Null
           New-Item -ItemType Directory -Force -Path "release-out" | Out-Null
@@ -86,10 +101,10 @@ jobs:
           Copy-Item "target\release\ytmusic-background.exe" "release-stage\"
           Copy-Item "apps\ui\src-tauri\icons\icon.ico" "release-stage\"
 
-          # Build single-click YTMDesktop-Setup.exe via Inno Setup 6
+          # Build single-click YTMDesktop-Setup.exe via Inno Setup 6 (preinstalled on windows-latest)
           $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) {
-            choco install innosetup -y --no-progress
+            throw "Inno Setup 6 (ISCC.exe) not found on runner"
           }
           & $iscc "/DAppVersion=$ver" "installer\ytmusicv2.iss"
           if ($LASTEXITCODE -ne 0) { throw "Inno Setup build failed" }
@@ -110,20 +125,28 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          RELEASE_SHA: ${{ github.sha }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.prerelease }}
         shell: pwsh
         run: |
-          $tag = "${{ steps.meta.outputs.tag }}"
+          $tag = $env:RELEASE_TAG
           $zip = "ytm-desktop-win64-$tag.zip"
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag "release-out/YTMDesktop-Setup.exe" "$zip" "latest.json" --clobber
-          } else {
-            gh release create $tag `
-              "release-out/YTMDesktop-Setup.exe" `
-              "$zip" `
-              "latest.json" `
-              --target "${{ github.sha }}" `
-              --title "$tag" `
-              --generate-notes
+            throw "GitHub Release $tag already exists; refusing to overwrite published release assets"
           }
+          $createArgs = @(
+            "release", "create", $tag,
+            "release-out/YTMDesktop-Setup.exe",
+            $zip,
+            "latest.json",
+            "--target", $env:RELEASE_SHA,
+            "--title", $tag,
+            "--generate-notes"
+          )
+          if ($env:IS_PRERELEASE -eq "true") {
+            $createArgs += "--prerelease"
+          }
+          & gh @createArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -438,22 +438,29 @@ function GeneralTab({
   const accent = config.accent_color.toLowerCase();
   const isCustom = !ACCENT_COLORS.some((c) => c.value === accent);
   const [manualCheckPhase, setManualCheckPhase] = useState<"idle" | "checking" | "checked">("idle");
+  const sawCheckingRef = useRef(false);
 
   useEffect(() => {
-    if (
-      manualCheckPhase === "checking" &&
-      updateState.state !== "checking" &&
-      updateState.state !== "idle"
-    ) {
+    if (manualCheckPhase !== "checking") return;
+    if (updateState.state === "checking") {
+      sawCheckingRef.current = true;
+      return;
+    }
+    if (sawCheckingRef.current || updateState.state === "error" || updateState.state === "ready" || updateState.state === "downloading") {
+      sawCheckingRef.current = false;
       setManualCheckPhase("checked");
-      if (updateState.state === "up_to_date") {
-        const t = setTimeout(() => setManualCheckPhase("idle"), 4500);
-        return () => clearTimeout(t);
-      }
     }
   }, [updateState.state, manualCheckPhase]);
 
+  // Separate effect so changing `manualCheckPhase` to "checked" does not immediately clear its own timer
+  useEffect(() => {
+    if (manualCheckPhase !== "checked" || updateState.state !== "up_to_date") return;
+    const t = window.setTimeout(() => setManualCheckPhase("idle"), 4500);
+    return () => window.clearTimeout(t);
+  }, [manualCheckPhase, updateState.state]);
+
   const handleCheckClick = () => {
+    sawCheckingRef.current = false;
     setManualCheckPhase("checking");
     onCheckUpdates();
   };
@@ -466,12 +473,6 @@ function GeneralTab({
           description="Starts the YTM Desktop background player when you sign in to Windows."
           checked={config.launch_on_startup}
           onChange={(launch_on_startup) => update({ launch_on_startup })}
-        />
-        <ToggleRow
-          title="Close window to tray"
-          description="Music keeps playing from the tray while the window is fully unloaded (0 MB UI RAM)."
-          checked={config.close_to_tray}
-          onChange={(close_to_tray) => update({ close_to_tray })}
         />
       </Section>
 
@@ -724,8 +725,8 @@ function AudioTab({
 
       <Section title="Stream resolver">
         <ToggleRow
-          title="Fall back to yt-dlp"
-          description="Used only when YTM Desktop's built-in resolver can't play a track."
+          title="Use yt-dlp for playback"
+          description="Recommended for reliable high-speed streaming and caching; falls back to the built-in resolver if unavailable."
           checked={config.prefer_ytdlp_fallback}
           onChange={(prefer_ytdlp_fallback) => update({ prefer_ytdlp_fallback })}
         />
@@ -790,8 +791,8 @@ function IntegrationsTab({
     const { db_bytes, artwork_bytes, data_dir } = cache.data;
     return (
       <>
-        Database {formatBytes(db_bytes)} • Artwork {formatBytes(artwork_bytes)}
-        <span className="block text-zinc-500">{data_dir}</span>
+        Database {formatBytes(db_bytes)} • Audio &amp; artwork cache {formatBytes(artwork_bytes)}
+        <span className="block text-zinc-400">{data_dir}</span>
       </>
     );
   };
@@ -807,10 +808,28 @@ function IntegrationsTab({
         />
         <ToggleRow
           title="Discord Rich Presence"
-          description="Shares what you're listening to on your Discord profile."
+          description="Shares what you're listening to on your Discord profile (requires your own Discord Application ID)."
           checked={config.discord_rpc_enabled}
           onChange={(discord_rpc_enabled) => update({ discord_rpc_enabled })}
         />
+        <Row
+          title="Discord Application ID"
+          description="Create an app at discord.com/developers/applications and paste its numeric Application ID here."
+        >
+          <input
+            type="text"
+            inputMode="numeric"
+            value={config.discord_rpc_app_id ?? ""}
+            disabled={!config.discord_rpc_enabled}
+            onChange={(e) => {
+              const cleaned = e.target.value.replace(/\s+/g, "");
+              update({ discord_rpc_app_id: cleaned || null }, SLIDER_DELAY);
+            }}
+            placeholder="e.g. 1234567890123456789"
+            aria-label="Discord Application ID"
+            className={`${inputClass} w-64 max-w-full disabled:opacity-40`}
+          />
+        </Row>
         <ToggleRow
           title="Show when paused"
           description="Keeps the Discord status visible while playback is paused."
@@ -994,6 +1013,7 @@ export function SettingsView({
   account,
   appVersion,
   updateState,
+  onTabChange,
   onSaveConfig,
   onSignIn,
   onSignOut,
@@ -1008,6 +1028,7 @@ export function SettingsView({
   account: AccountInfo;
   appVersion: string;
   updateState: UpdateState;
+  onTabChange: (tab: SettingsTab) => void;
   onSaveConfig: (next: AppConfig) => Promise<void>;
   onSignIn: () => void;
   onSignOut: () => void;
@@ -1017,12 +1038,9 @@ export function SettingsView({
   onStarGitHub: () => void;
   onNotify: (msg: string) => void;
 }) {
-  const [tab, setTab] = useState<SettingsTab>(initialTab ?? "general");
+  // Route owns the active tab so TitleBar/Sidebar shortcuts always switch cleanly
+  const tab: SettingsTab = initialTab ?? "general";
   const { draft, update } = useConfigDraft(config, onSaveConfig);
-
-  useEffect(() => {
-    if (initialTab) setTab(initialTab);
-  }, [initialTab]);
 
   return (
     <div className="p-6 max-w-4xl mx-auto space-y-6">
@@ -1034,7 +1052,7 @@ export function SettingsView({
             key={id}
             role="tab"
             aria-selected={tab === id}
-            onClick={() => setTab(id)}
+            onClick={() => tab !== id && onTabChange(id)}
             className={`shrink-0 flex items-center gap-1.5 px-3 py-2.5 -outline-offset-2 text-xs font-medium border-b-2 transition-colors ${
               tab === id ? "border-accent text-white" : "border-transparent text-zinc-400 hover:text-zinc-100"
             }`}

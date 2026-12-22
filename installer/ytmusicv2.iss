@@ -55,6 +55,13 @@ Root: HKCU; Subkey: "Software\Classes\AppUserModelId\Grav.YTMDesktop"; ValueType
 Root: HKCU; Subkey: "Software\Classes\AppUserModelId\Grav.YTMDesktop"; ValueType: string; ValueName: "IconBackgroundColor"; ValueData: "FF131418"
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "YTM Desktop"; ValueData: """{app}\ytmusic-background.exe"""; Flags: uninsdeletevalue; Tasks: startup
 
+[UninstallDelete]
+Type: files; Name: "{userappdata}\grav\YTMDesktop\data\google_auth.dpapi"
+Type: files; Name: "{userappdata}\grav\YTMDesktop\data\auth.epoch"
+Type: files; Name: "{userappdata}\grav\YTMDesktop\data\ipc.token"
+Type: files; Name: "{userappdata}\grav\YTMDesktop\data\.yt_ck_*.tmp"
+Type: filesandordirs; Name: "{userappdata}\grav\YTMDesktop\data\auth_profile"
+
 [Run]
 Filename: "{app}\ytmusic-background.exe"; Flags: nowait runhidden
 Filename: "{app}\ytmusic-ui.exe"; Description: "Launch YTM Desktop"; Flags: nowait postinstall skipifsilent

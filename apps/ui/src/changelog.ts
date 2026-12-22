@@ -20,7 +20,7 @@ export const CHANGELOG: ReleaseNotes[] = [
     changes: [
       {
         kind: "added",
-        text: "Split-process Windows 11 architecture: a lightweight pure-Rust background audio daemon (~25 MB RAM) keeps music playing even after you close the window (0 MB UI RAM).",
+        text: "Dedicated pure-Rust audio engine with instant session memory: closing the app stops playback cleanly, and reopening restores your last-played song, timestamp, and queue (paused).",
       },
       {
         kind: "added",

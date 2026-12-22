@@ -1,7 +1,7 @@
 import React, { useState } from "react";
 import { Clock, Disc, Heart, ListMusic, Loader2, LogIn, Play, Plus, Shuffle, User, type LucideIcon } from "lucide-react";
 import { api } from "../api";
-import type { AccountInfo, PlaylistSummary, Route, ShelfItem, Track } from "../types";
+import type { AccountInfo, LikeStatus, PlaylistSummary, Route, ShelfItem, Track } from "../types";
 import {
   EmptyState,
   ErrorState,
@@ -19,7 +19,11 @@ import {
 import { TrackTable } from "./PlaylistView";
 
 type LibraryTab = "playlists" | "liked" | "albums" | "artists" | "history";
-type TabProps = PlaybackProps & { onNotify: (msg: string) => void };
+type TabProps = PlaybackProps & {
+  likeOverrides?: Record<string, LikeStatus>;
+  onLikeChanged?: (videoId: string, status: LikeStatus) => void;
+  onNotify: (msg: string) => void;
+};
 
 const TABS: { id: LibraryTab; label: string; icon: LucideIcon }[] = [
   { id: "playlists", label: "Playlists", icon: ListMusic },
@@ -35,7 +39,7 @@ const PRIVACY_OPTIONS = [
   { value: "PUBLIC", label: "Public" },
 ];
 
-function CreatePlaylistModal({
+export function CreatePlaylistModal({
   onClose,
   onCreated,
 }: {
@@ -195,6 +199,8 @@ export function LibraryView({
   playlists,
   currentVideoId,
   isPlaying,
+  likeOverrides,
+  onLikeChanged,
   onRefreshPlaylists,
   onNavigate,
   onPlayTrack,
@@ -207,6 +213,8 @@ export function LibraryView({
   playlists: PlaylistSummary[];
   currentVideoId: string | null;
   isPlaying: boolean;
+  likeOverrides?: Record<string, LikeStatus>;
+  onLikeChanged?: (videoId: string, status: LikeStatus) => void;
   onRefreshPlaylists: () => void;
   onNavigate: (r: Route) => void;
   onPlayTrack: (track: Track, context?: Track[], startIndex?: number) => void;
@@ -256,7 +264,14 @@ export function LibraryView({
           <MediaGrid items={playlistItems} {...playback} />
         );
       case "liked":
-        return <LikedTab {...playback} onNotify={onNotify} />;
+        return (
+          <LikedTab
+            {...playback}
+            likeOverrides={likeOverrides}
+            onLikeChanged={onLikeChanged}
+            onNotify={onNotify}
+          />
+        );
       case "albums":
         return (
           <CollectionTab
@@ -280,7 +295,15 @@ export function LibraryView({
           />
         );
       case "history":
-        return <HistoryTab key={String(account.signed_in)} {...playback} onNotify={onNotify} />;
+        return (
+          <HistoryTab
+            key={String(account.signed_in)}
+            {...playback}
+            likeOverrides={likeOverrides}
+            onLikeChanged={onLikeChanged}
+            onNotify={onNotify}
+          />
+        );
     }
   };
 

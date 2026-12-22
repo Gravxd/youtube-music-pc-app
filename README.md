@@ -31,7 +31,7 @@
 > [!IMPORTANT]
 > **Unofficial & Independent Client:** YTM Desktop is an independent, community open-source project and is **not affiliated with, endorsed by, sponsored by, or connected to Google LLC or YouTube**. "YouTube", "YouTube Music", and related names and marks are registered trademarks of Google LLC.
 >
-> This app is designed as a better desktop player for people using their own **YouTube Music / YouTube Premium** account. It does **not** bypass paywalls, strip DRM, block ads, or download/export audio files for offline distribution.
+> This app is designed as a desktop player for people using their own **YouTube Music / YouTube Premium** account. It maintains a bounded local LRU playback cache for fast skips and seeking, and is **not** intended for exporting, redistributing, or ripping media files. Using any third-party YouTube client carries inherent account and Terms of Service risks — use it at your own discretion.
 
 ---
 
@@ -39,7 +39,7 @@
 
 1. **[Download YTM Desktop](https://github.com/Gravxd/youtube-music-pc-app/releases/latest/download/YTMDesktop-Setup.exe)** and run the installer. No admin prompt needed — it installs cleanly for your user account in seconds.
 2. **Sign in with your Google account.** All of your playlists, Liked Music, listening history, and recommendations sync straight away.
-3. **Hit play.** Close the window whenever you want — the lightweight background audio engine keeps your music playing from the system tray using ~25 MB of RAM.
+3. **Hit play.** Fast cold starts, instant scrubbing, and automatic session memory — reopening the app brings back your last-played track, timestamp, and queue ready to resume.
 
 > [!TIP]
 > Press **Ctrl + K** anywhere in the app to jump straight to any song, artist, playlist, or setting without touching your mouse.
@@ -60,7 +60,7 @@ YTM Desktop was built to fix that — not to work around subscriptions, but to g
 
 Instead of wrapping an entire Chrome instance, playback runs in a dedicated pure-Rust background audio engine.
 
-- **Close the window and keep listening.** Closing the UI frees WebView memory completely (`0 MB` UI RAM) while the background engine stays around `~25 MB`.
+- **Lightweight & remembers where you left off.** Closing the window shuts everything down cleanly, and reopening brings back your last-played song, timestamp, and queue (paused, never auto-playing).
 - **Tracks start in ~200 ms.** Pure-Rust HTTP/2 audio streaming and smart local caching make clicking play, skipping, and scrubbing feel immediate.
 - **Native Windows audio.** Pick your exact WASAPI output device (headset, speakers, GoXLR, Voicemeeter, etc.) directly inside the app.
 
@@ -102,8 +102,8 @@ This app is built primarily for YouTube Music Premium users who want a better PC
 **Is my Google login safe?**
 Yes. You sign in directly on Google's real login page inside an isolated WebView2 window — the app never sees or stores your password. Session cookies are encrypted immediately using Windows DPAPI (the same OS-level vault Chrome and Edge use) and never leave your PC except when talking directly to YouTube Music.
 
-**Why does closing the window keep playing music?**
-The audio engine runs as a tiny separate background process (`ytmusic-background.exe`). That way closing the window dumps the UI memory completely while your music, media keys, and Stream Deck controls keep working. Right-click the tray icon and choose **Quit** whenever you want to stop it completely.
+**Does it remember what I was listening to when I reopen it?**
+Yes. Closing the app stops playback cleanly and saves your current song, playback position, and queue locally. When you reopen YTM Desktop, it restores your last track and timestamp paused so you can pick right back up whenever you press play.
 
 **How do updates work?**
 The app checks GitHub Releases automatically, verifies every update archive against its SHA-256 checksum, and installs cleanly on restart. You can also check manually anytime in **Settings → Updates & About**.
@@ -182,7 +182,7 @@ Requires **Windows 11 (x64)**, [Rust](https://rustup.rs/) (stable MSVC toolchain
 
 - **Non-affiliation:** YTM Desktop is an unofficial, independent third-party desktop client created by **Grav**. It is not affiliated with, endorsed by, sponsored by, or officially connected to **Google LLC**, **YouTube**, **Elgato**, **Discord**, or **Microsoft**.
 - **Trademarks:** All product names, logos, album artwork, and brands (including *YouTube*, *YouTube Music*, *Stream Deck*, *Discord*, and *Windows*) are the property of their respective owners and are used strictly for identification purposes. They are not covered by this project's license.
-- **Respect for services & creators:** This client does not bypass subscriptions, remove ads, circumvent DRM, or offer media ripping/downloading. Users authenticate directly with their own Google accounts and remain subject to [YouTube's Terms of Service](https://www.youtube.com/t/terms).
+- **Respect for services & creators:** This client is intended for personal listening with your own YouTube Music account and is not designed for media export or redistribution. Users remain solely responsible for complying with [YouTube's Terms of Service](https://www.youtube.com/t/terms).
 - **No warranty:** This software is provided *"as is"*, without warranty of any kind, express or implied, as detailed in the GPL-3.0 license.
 
 ## License

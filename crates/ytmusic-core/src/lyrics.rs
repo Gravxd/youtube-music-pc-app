@@ -113,13 +113,18 @@ fn parse_lrc_timestamp(tag: &str) -> Option<u64> {
     };
     let secs: u64 = sec_str.trim().parse().ok()?;
     let frac_clean = frac_str.trim();
+    if !frac_clean.is_ascii() {
+        return None;
+    }
     let ms: u64 = match frac_clean.len() {
         0 => 0,
-        1 => frac_clean.parse::<u64>().ok()? * 100,
-        2 => frac_clean.parse::<u64>().ok()? * 10,
-        _ => frac_clean[..3].parse::<u64>().ok()?,
+        1 => frac_clean.parse::<u64>().ok()?.checked_mul(100)?,
+        2 => frac_clean.parse::<u64>().ok()?.checked_mul(10)?,
+        _ => frac_clean.get(..3)?.parse::<u64>().ok()?,
     };
-    Some(mins * 60_000 + secs * 1_000 + ms)
+    mins.checked_mul(60_000)?
+        .checked_add(secs.checked_mul(1_000)?)?
+        .checked_add(ms)
 }
 
 /// Fetches millisecond-synced lyrics from LRCLIB (exact match first, then duration-scored search).
@@ -271,5 +276,14 @@ mod tests {
             clean_track_title("Song Title (feat. Someone) (Official Audio)"),
             "Song Title (feat. Someone)"
         );
+    }
+
+    #[test]
+    fn handles_malformed_multibyte_and_overflow_lrc_timestamps() {
+        let sample = "[00:01.12é] Bad frac\n[999999999999999:00.00] Overflow\n[00:05.25] Valid\n";
+        let lines = parse_lrc(sample);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].start_ms, 5_250);
+        assert_eq!(lines[0].text, "Valid");
     }
 }

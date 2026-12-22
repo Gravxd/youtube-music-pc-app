@@ -39,7 +39,11 @@
 }
 
 .high-contrast .ytm-surface {
-  border-color: rgba(255, 255, 255, 0.18);
+  border-color: rgba(255, 255, 255, 0.24);
+}
+
+.high-contrast [class*="border-white/"] {
+  border-color: rgba(255, 255, 255, 0.22) !important;
 }
 
 .reduced-motion *,

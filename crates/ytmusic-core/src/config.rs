@@ -1,10 +1,15 @@
 use crate::data_dir;
 use crate::models::{AudioQuality, EqSettings};
+use crate::secrets::CrossProcessLock;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use tracing::warn;
+
+const CONFIG_MUTEX_NAME: &str = "Local\\GravYTMDesktopConfigLock";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct HotkeyConfig {
     pub enabled: bool,
     pub play_pause: String,
@@ -48,7 +53,6 @@ pub struct AppConfig {
     pub discord_rpc_show_paused: bool,
     pub discord_rpc_app_id: Option<String>,
     pub hotkeys: HotkeyConfig,
-    pub close_to_tray: bool,
     pub launch_on_startup: bool,
     pub start_minimized: bool,
     pub ui_scale: f32,
@@ -81,7 +85,6 @@ impl Default for AppConfig {
             discord_rpc_show_paused: false,
             discord_rpc_app_id: None,
             hotkeys: HotkeyConfig::default(),
-            close_to_tray: true,
             launch_on_startup: false,
             start_minimized: false,
             ui_scale: 1.0,
@@ -105,26 +108,53 @@ impl AppConfig {
     }
 
     pub fn load_or_default() -> Result<Self> {
+        let _lock = CrossProcessLock::acquire(CONFIG_MUTEX_NAME);
         let path = Self::path();
         if !path.exists() {
             let cfg = Self::default();
+            drop(_lock);
             cfg.save()?;
             return Ok(cfg);
         }
         let raw = std::fs::read_to_string(&path)?;
-        let cfg: Self = serde_json::from_str(&raw).unwrap_or_default();
-        Ok(cfg)
+        match serde_json::from_str::<Self>(&raw) {
+            Ok(cfg) => Ok(cfg),
+            Err(e) => {
+                warn!("config.json could not be parsed ({e}); backing up to config.json.bak and loading defaults");
+                let backup = path.with_extension("json.bak");
+                let _ = std::fs::copy(&path, &backup);
+                Ok(Self::default())
+            }
+        }
     }
 
     pub fn save(&self) -> Result<()> {
+        let _lock = CrossProcessLock::acquire(CONFIG_MUTEX_NAME);
         let path = Self::path();
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let tmp = path.with_extension("json.tmp");
+        let tmp = path.with_file_name(format!(".config.{}.tmp", uuid::Uuid::new_v4()));
         let serialized = serde_json::to_string_pretty(self)?;
         std::fs::write(&tmp, serialized)?;
-        std::fs::rename(&tmp, &path)?;
+        if let Err(e) = std::fs::rename(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deserializes_legacy_config_with_removed_close_to_tray_field() {
+        let legacy = r#"{"volume": 0.42, "close_to_tray": true, "launch_on_startup": true}"#;
+        let cfg: AppConfig = serde_json::from_str(legacy).expect("legacy config should parse");
+        assert!((cfg.volume - 0.42).abs() < 1e-6);
+        assert!(cfg.launch_on_startup);
+        assert!(cfg.auto_check_updates);
     }
 }

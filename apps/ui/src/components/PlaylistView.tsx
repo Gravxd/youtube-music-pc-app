@@ -1,7 +1,23 @@
-import React, { memo, useCallback, useEffect, useMemo, useState } from "react";
-import { Clock, Heart, ListMusic, Loader2, Pause, Play, Search, SearchX, Shuffle, Trash2 } from "lucide-react";
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
+  CheckCircle2,
+  Clock,
+  CopyMinus,
+  Heart,
+  ListMusic,
+  Loader2,
+  Pause,
+  Play,
+  Search,
+  SearchX,
+  Shuffle,
+  Trash2,
+} from "lucide-react";
 import { api } from "../api";
-import type { LikeStatus, Route, Track } from "../types";
+import type { LikeStatus, PlaylistDetail, Route, Track } from "../types";
 import { formatArtists, formatDuration } from "../types";
 import {
   ArtistLinks,
@@ -23,6 +39,159 @@ import {
 
 const ROW_GRID =
   "grid items-center gap-3 px-3 grid-cols-[1.75rem_minmax(0,1fr)_1.75rem_3rem] xl:grid-cols-[1.75rem_minmax(0,3fr)_minmax(0,2fr)_1.75rem_3rem]";
+
+type SortField = "default" | "title" | "artist" | "album" | "duration";
+type SortDir = "asc" | "desc";
+type SortKey = `${SortField}:${SortDir}`;
+
+interface PlaylistSort {
+  field: SortField;
+  dir: SortDir;
+}
+
+const SORT_OPTIONS: { value: SortKey; label: string }[] = [
+  { value: "default:asc", label: "Playlist order" },
+  { value: "default:desc", label: "Reverse order" },
+  { value: "title:asc", label: "Title (A–Z)" },
+  { value: "title:desc", label: "Title (Z–A)" },
+  { value: "artist:asc", label: "Artist (A–Z)" },
+  { value: "artist:desc", label: "Artist (Z–A)" },
+  { value: "album:asc", label: "Album (A–Z)" },
+  { value: "album:desc", label: "Album (Z–A)" },
+  { value: "duration:asc", label: "Shortest first" },
+  { value: "duration:desc", label: "Longest first" },
+];
+
+const SORT_STORAGE_KEY = "ytmv2_playlist_sorts";
+const DEFAULT_SORT: PlaylistSort = { field: "default", dir: "asc" };
+
+function loadSavedSort(browseId: string): PlaylistSort {
+  try {
+    const raw = localStorage.getItem(SORT_STORAGE_KEY);
+    if (!raw) return DEFAULT_SORT;
+    const map = JSON.parse(raw) as Record<string, string>;
+    const val = map[browseId];
+    if (!val || !SORT_OPTIONS.some((o) => o.value === val)) return DEFAULT_SORT;
+    const [field, dir] = val.split(":") as [SortField, SortDir];
+    return { field, dir };
+  } catch {
+    return DEFAULT_SORT;
+  }
+}
+
+function saveSort(browseId: string, sort: PlaylistSort) {
+  try {
+    const raw = localStorage.getItem(SORT_STORAGE_KEY);
+    const map: Record<string, string> = raw ? (JSON.parse(raw) as Record<string, string>) : {};
+    const key: SortKey = `${sort.field}:${sort.dir}`;
+    if (key === "default:asc") {
+      delete map[browseId];
+    } else {
+      map[browseId] = key;
+    }
+    localStorage.setItem(SORT_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+const collator = new Intl.Collator(undefined, { sensitivity: "base", numeric: true });
+
+function sortTracks(tracks: Track[], sort: PlaylistSort): Track[] {
+  if (sort.field === "default" && sort.dir === "asc") return tracks;
+  if (sort.field === "default" && sort.dir === "desc") return [...tracks].reverse();
+
+  const mult = sort.dir === "asc" ? 1 : -1;
+  return tracks
+    .map((track, idx) => ({ track, idx }))
+    .sort((a, b) => {
+      let cmp = 0;
+      if (sort.field === "title") {
+        cmp = collator.compare(a.track.title, b.track.title) * mult;
+      } else if (sort.field === "artist") {
+        const aa = formatArtists(a.track);
+        const ba = formatArtists(b.track);
+        cmp = collator.compare(aa, ba) * mult;
+        if (cmp === 0) cmp = collator.compare(a.track.title, b.track.title);
+      } else if (sort.field === "album") {
+        const aa = a.track.album?.name ?? "";
+        const ba = b.track.album?.name ?? "";
+        if (!aa && ba) return 1;
+        if (aa && !ba) return -1;
+        cmp = collator.compare(aa, ba) * mult;
+        if (cmp === 0) cmp = collator.compare(a.track.title, b.track.title);
+      } else if (sort.field === "duration") {
+        const ad = a.track.duration_secs;
+        const bd = b.track.duration_secs;
+        if (ad == null && bd != null) return 1;
+        if (ad != null && bd == null) return -1;
+        cmp = ((ad ?? 0) - (bd ?? 0)) * mult;
+        if (cmp === 0) cmp = collator.compare(a.track.title, b.track.title);
+      }
+      return cmp !== 0 ? cmp : a.idx - b.idx;
+    })
+    .map((x) => x.track);
+}
+
+interface DuplicateCandidate {
+  track: Track;
+  position: number; // 1-based position in playlist
+  keptPosition: number; // 1-based position of the copy being kept
+  kind: "exact" | "similar";
+}
+
+function normalizeMatchKey(track: Track): string | null {
+  const title = track.title.trim().toLowerCase().replace(/\s+/g, " ");
+  const artist = (track.artists[0]?.name ?? "").trim().toLowerCase().replace(/\s+/g, " ");
+  if (!title || !artist) return null;
+  return `${title}::${artist}`;
+}
+
+function findDuplicates(tracks: Track[], keep: "first" | "last"): DuplicateCandidate[] {
+  const indices = tracks.map((_, i) => i);
+  if (keep === "last") indices.reverse();
+
+  const seenVideoId = new Map<string, number>();
+  const seenKey = new Map<string, number>();
+  const found: DuplicateCandidate[] = [];
+
+  for (const idx of indices) {
+    const track = tracks[idx];
+    const existingVid = seenVideoId.get(track.video_id);
+    if (existingVid !== undefined) {
+      if (track.set_video_id) {
+        found.push({
+          track,
+          position: idx + 1,
+          keptPosition: existingVid + 1,
+          kind: "exact",
+        });
+      }
+      continue;
+    }
+    seenVideoId.set(track.video_id, idx);
+
+    const key = normalizeMatchKey(track);
+    if (key) {
+      const existingKey = seenKey.get(key);
+      if (existingKey !== undefined) {
+        if (track.set_video_id) {
+          found.push({
+            track,
+            position: idx + 1,
+            keptPosition: existingKey + 1,
+            kind: "similar",
+          });
+        }
+      } else {
+        seenKey.set(key, idx);
+      }
+    }
+  }
+
+  found.sort((a, b) => a.position - b.position);
+  return found;
+}
 
 interface TableRowProps {
   track: Track;
@@ -138,8 +307,12 @@ export function TrackTable({
   tracks,
   filter = "",
   playlistId,
+  sort,
+  onToggleColumnSort,
   currentVideoId,
   isPlaying,
+  likeOverrides,
+  onLikeChanged,
   onNavigate,
   onPlayTrack,
   onOpenContextMenu,
@@ -148,8 +321,12 @@ export function TrackTable({
   tracks: Track[];
   filter?: string;
   playlistId?: string;
+  sort?: PlaylistSort;
+  onToggleColumnSort?: (field: SortField) => void;
   currentVideoId: string | null;
   isPlaying: boolean;
+  likeOverrides?: Record<string, LikeStatus>;
+  onLikeChanged?: (videoId: string, status: LikeStatus) => void;
   onNavigate: (r: Route) => void;
   onPlayTrack: (track: Track, context?: Track[], startIndex?: number) => void;
   onOpenContextMenu: (e: React.MouseEvent, track: Track, playlistId?: string) => void;
@@ -176,20 +353,32 @@ export function TrackTable({
   const toggleLike = useCallback(
     (track: Track, status: LikeStatus) => {
       const id = track.video_id;
-      const previous: LikeStatus = status === "liked" ? "indifferent" : "liked";
+      const previous: LikeStatus = likeOverrides?.[id] ?? likes[id] ?? track.like_status;
       setLikes((prev) => ({ ...prev, [id]: status }));
+      onLikeChanged?.(id, status);
       api.setLikeStatus(id, status).catch((err: unknown) => {
         setLikes((prev) => ({ ...prev, [id]: previous }));
+        onLikeChanged?.(id, previous);
         onNotify(String(err));
       });
     },
-    [onNotify]
+    [likeOverrides, likes, onLikeChanged, onNotify]
   );
 
   const openContextMenu = useCallback(
     (e: React.MouseEvent, track: Track) => onOpenContextMenu(e, track, playlistId),
     [onOpenContextMenu, playlistId]
   );
+
+  const renderSortIcon = (field: SortField) => {
+    if (!sort || sort.field !== field) return null;
+    if (field === "default" && sort.dir === "asc") return null;
+    return sort.dir === "asc" ? (
+      <ArrowUp className="w-3 h-3 text-accent shrink-0" />
+    ) : (
+      <ArrowDown className="w-3 h-3 text-accent shrink-0" />
+    );
+  };
 
   if (rows.length === 0) {
     return (
@@ -206,13 +395,56 @@ export function TrackTable({
       <div
         className={`h-8 mb-1 border-b border-white/[0.06] text-xs font-medium text-zinc-400 ${ROW_GRID}`}
       >
-        <span className="text-center">#</span>
-        <span>Title</span>
-        <span className="hidden xl:block">Album</span>
+        {onToggleColumnSort ? (
+          <button
+            onClick={() => onToggleColumnSort("default")}
+            title="Sort by playlist order"
+            className="flex items-center justify-center gap-0.5 hover:text-white transition-colors"
+          >
+            <span>#</span>
+            {renderSortIcon("default")}
+          </button>
+        ) : (
+          <span className="text-center">#</span>
+        )}
+        {onToggleColumnSort ? (
+          <button
+            onClick={() => onToggleColumnSort("title")}
+            className="flex items-center gap-1 text-left hover:text-white transition-colors"
+          >
+            <span>Title</span>
+            {renderSortIcon("title")}
+          </button>
+        ) : (
+          <span>Title</span>
+        )}
+        {onToggleColumnSort ? (
+          <button
+            onClick={() => onToggleColumnSort("album")}
+            className="hidden xl:flex items-center gap-1 text-left hover:text-white transition-colors"
+          >
+            <span>Album</span>
+            {renderSortIcon("album")}
+          </button>
+        ) : (
+          <span className="hidden xl:block">Album</span>
+        )}
         <span />
-        <span className="flex justify-end" title="Duration">
-          <Clock className="w-3.5 h-3.5" />
-        </span>
+        {onToggleColumnSort ? (
+          <button
+            onClick={() => onToggleColumnSort("duration")}
+            title="Sort by duration"
+            aria-label="Sort by duration"
+            className="flex items-center justify-end gap-1 hover:text-white transition-colors"
+          >
+            {renderSortIcon("duration")}
+            <Clock className="w-3.5 h-3.5" />
+          </button>
+        ) : (
+          <span className="flex justify-end" title="Duration">
+            <Clock className="w-3.5 h-3.5" />
+          </span>
+        )}
       </div>
       {rows.map(({ track, index }) => {
         const isCurrent = track.video_id === currentVideoId;
@@ -221,7 +453,7 @@ export function TrackTable({
             key={`${track.set_video_id ?? track.video_id}-${index}`}
             track={track}
             index={index}
-            likeStatus={likes[track.video_id] ?? track.like_status}
+            likeStatus={likeOverrides?.[track.video_id] ?? likes[track.video_id] ?? track.like_status}
             isCurrent={isCurrent}
             isPlaying={isCurrent && isPlaying}
             onPlay={play}
@@ -235,10 +467,249 @@ export function TrackTable({
   );
 }
 
+function RemoveDuplicatesModal({
+  detail,
+  onLoadAllTracks,
+  onRemoved,
+  onNotify,
+  onClose,
+}: {
+  detail: PlaylistDetail;
+  onLoadAllTracks: () => Promise<Track[]>;
+  onRemoved: (removedSetVideoIds: Set<string>) => void;
+  onNotify: (msg: string) => void;
+  onClose: () => void;
+}) {
+  const [scanning, setScanning] = useState(Boolean(detail.continuation));
+  const [scanError, setScanError] = useState<string | null>(null);
+  const [scannedTracks, setScannedTracks] = useState<Track[]>(detail.tracks);
+  const [keep, setKeep] = useState<"first" | "last">("first");
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [removing, setRemoving] = useState(false);
+
+  const loadAllRef = useRef(onLoadAllTracks);
+  loadAllRef.current = onLoadAllTracks;
+
+  // Automatically load all remaining playlist pages first so duplicates past track 100 aren't missed
+  useEffect(() => {
+    if (!detail.continuation) {
+      setScannedTracks(detail.tracks);
+      setScanning(false);
+      return;
+    }
+    let cancelled = false;
+    setScanning(true);
+    setScanError(null);
+    loadAllRef
+      .current()
+      .then((all) => {
+        if (!cancelled) {
+          setScannedTracks(all);
+          setScanning(false);
+        }
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          setScanError(`Couldn't load the full playlist: ${String(err)}`);
+          setScanning(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [detail.id]);
+
+  const candidates = useMemo(() => findDuplicates(scannedTracks, keep), [scannedTracks, keep]);
+  const exact = useMemo(() => candidates.filter((c) => c.kind === "exact"), [candidates]);
+  const similar = useMemo(() => candidates.filter((c) => c.kind === "similar"), [candidates]);
+
+  // Pre-select exact duplicates only; leave same-title/different-video matches unchecked for safety
+  useEffect(() => {
+    setSelected(new Set(exact.map((c) => c.track.set_video_id!).filter(Boolean)));
+  }, [exact]);
+
+  const toggleItem = (svid: string) => {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(svid)) next.delete(svid);
+      else next.add(svid);
+      return next;
+    });
+  };
+
+  const handleRemove = async () => {
+    const items = candidates
+      .filter((c) => c.track.set_video_id && selected.has(c.track.set_video_id))
+      .map((c) => ({
+        video_id: c.track.video_id,
+        set_video_id: c.track.set_video_id!,
+      }));
+    if (items.length === 0) return;
+
+    setRemoving(true);
+    try {
+      const removed = await api.removeManyFromPlaylist(detail.id, items);
+      onRemoved(new Set(items.map((i) => i.set_video_id)));
+      onNotify(`Removed ${removed} duplicate${removed === 1 ? "" : "s"} from "${detail.title}"`);
+      onClose();
+    } catch (err) {
+      onNotify(`Couldn't remove duplicates: ${String(err)}`);
+      setRemoving(false);
+    }
+  };
+
+  const renderRow = (c: DuplicateCandidate) => {
+    const svid = c.track.set_video_id!;
+    const checked = selected.has(svid);
+    return (
+      <label
+        key={svid}
+        className="flex items-center gap-3 px-3 py-2 rounded-lg hover:bg-white/[0.04] cursor-pointer"
+      >
+        <input
+          type="checkbox"
+          checked={checked}
+          onChange={() => toggleItem(svid)}
+          className="accent-[var(--accent)] w-3.5 h-3.5 rounded shrink-0"
+        />
+        <Artwork src={thumb(c.track.thumbnail_url, 96)} className="w-8 h-8 rounded shrink-0" />
+        <div className="min-w-0 flex-1">
+          <div className="text-xs font-medium text-zinc-100 truncate">{c.track.title}</div>
+          <div className="text-[0.72rem] text-zinc-400 truncate">
+            {formatArtists(c.track)} · #{c.position} (keeping #{c.keptPosition})
+          </div>
+        </div>
+      </label>
+    );
+  };
+
+  return (
+    <Modal title="Remove duplicates" className="max-w-lg" onClose={onClose}>
+      {scanning ? (
+        <div className="py-8 flex flex-col items-center gap-3 text-center">
+          <Loader2 className="w-5 h-5 text-accent animate-spin" />
+          <p className="text-xs text-zinc-300">
+            Loading all tracks in &ldquo;{detail.title}&rdquo; so no duplicates are missed...
+          </p>
+        </div>
+      ) : scanError ? (
+        <div className="space-y-4">
+          <p className="text-xs text-rose-400 leading-relaxed">{scanError}</p>
+          <div className="flex justify-end">
+            <button onClick={onClose} className={btnSecondary}>
+              Close
+            </button>
+          </div>
+        </div>
+      ) : candidates.length === 0 ? (
+        <div className="py-6 flex flex-col items-center gap-2.5 text-center">
+          <CheckCircle2 className="w-6 h-6 text-emerald-400" />
+          <p className="text-sm font-medium text-white">No duplicates found</p>
+          <p className="text-xs text-zinc-400">
+            Scanned all {scannedTracks.length} track{scannedTracks.length === 1 ? "" : "s"} in &ldquo;{detail.title}&rdquo;.
+          </p>
+          <div className="pt-3">
+            <button onClick={onClose} className={btnPrimary}>
+              Done
+            </button>
+          </div>
+        </div>
+      ) : (
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-400">
+            <span>
+              Scanned {scannedTracks.length} tracks · {exact.length} exact
+              {similar.length > 0 ? `, ${similar.length} possible` : ""}
+            </span>
+            <div className="flex items-center gap-1.5">
+              <span>Keep:</span>
+              <select
+                value={keep}
+                onChange={(e) => setKeep(e.target.value as "first" | "last")}
+                aria-label="Which copy to keep"
+                className="h-7 px-2 rounded-md bg-surface-0 border border-white/[0.08] text-xs text-zinc-200 focus:outline-none focus:border-accent"
+              >
+                <option value="first" className="bg-surface-2">
+                  First copy
+                </option>
+                <option value="last" className="bg-surface-2">
+                  Last copy
+                </option>
+              </select>
+            </div>
+          </div>
+
+          <div className="max-h-72 overflow-y-auto space-y-3 pr-1">
+            {exact.length > 0 && (
+              <div className="space-y-1">
+                <div className="px-1 text-[0.72rem] font-medium text-zinc-400">
+                  Exact duplicates ({exact.length})
+                </div>
+                <div className="rounded-lg bg-surface-0/60 border border-white/[0.06] divide-y divide-white/[0.04]">
+                  {exact.map(renderRow)}
+                </div>
+              </div>
+            )}
+
+            {similar.length > 0 && (
+              <div className="space-y-1">
+                <div className="px-1 text-[0.72rem] font-medium text-zinc-400">
+                  Same title &amp; artist, different version ({similar.length}) — unchecked by default
+                </div>
+                <div className="rounded-lg bg-surface-0/60 border border-white/[0.06] divide-y divide-white/[0.04]">
+                  {similar.map(renderRow)}
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="flex items-center justify-between gap-2 pt-1">
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() =>
+                  setSelected(new Set(candidates.map((c) => c.track.set_video_id!).filter(Boolean)))
+                }
+                className="text-xs text-zinc-400 hover:text-white transition-colors"
+              >
+                Select all
+              </button>
+              <span className="text-zinc-600">·</span>
+              <button
+                type="button"
+                onClick={() => setSelected(new Set())}
+                className="text-xs text-zinc-400 hover:text-white transition-colors"
+              >
+                Clear
+              </button>
+            </div>
+            <div className="flex items-center gap-2">
+              <button onClick={onClose} disabled={removing} className={btnSecondary}>
+                Cancel
+              </button>
+              <button
+                onClick={handleRemove}
+                disabled={removing || selected.size === 0}
+                className={`${btnPrimary} !bg-rose-600`}
+              >
+                {removing && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                Remove {selected.size} duplicate{selected.size === 1 ? "" : "s"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </Modal>
+  );
+}
+
 export function PlaylistView({
   browseId,
   currentVideoId,
   isPlaying,
+  likeOverrides,
+  onLikeChanged,
+  removedTrackEvent,
   onNavigate,
   onPlayTrack,
   onOpenContextMenu,
@@ -248,6 +719,9 @@ export function PlaylistView({
   browseId: string;
   currentVideoId: string | null;
   isPlaying: boolean;
+  likeOverrides?: Record<string, LikeStatus>;
+  onLikeChanged?: (videoId: string, status: LikeStatus) => void;
+  removedTrackEvent?: { playlistId: string; setVideoId: string; seq: number } | null;
   onNavigate: (r: Route) => void;
   onPlayTrack: (track: Track, context?: Track[], startIndex?: number) => void;
   onOpenContextMenu: (e: React.MouseEvent, track: Track, playlistId?: string) => void;
@@ -259,14 +733,74 @@ export function PlaylistView({
     [browseId]
   );
   const [filter, setFilter] = useState("");
+  const [sort, setSort] = useState<PlaylistSort>(() => loadSavedSort(browseId));
   const [loadingMore, setLoadingMore] = useState(false);
+  const [loadingAll, setLoadingAll] = useState(false);
+  const [showDedupe, setShowDedupe] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
 
   useEffect(() => {
     setFilter("");
+    setSort(loadSavedSort(browseId));
+    setShowDedupe(false);
     setConfirmDelete(false);
   }, [browseId]);
+
+  const updateSort = useCallback(
+    (next: PlaylistSort) => {
+      setSort(next);
+      saveSort(browseId, next);
+    },
+    [browseId]
+  );
+
+  const toggleColumnSort = useCallback(
+    (field: SortField) => {
+      setSort((prev) => {
+        const next: PlaylistSort =
+          prev.field === field
+            ? { field, dir: prev.dir === "asc" ? "desc" : "asc" }
+            : { field, dir: "asc" };
+        saveSort(browseId, next);
+        return next;
+      });
+    },
+    [browseId]
+  );
+
+  const sortedTracks = useMemo(
+    () => (detail ? sortTracks(detail.tracks, sort) : []),
+    [detail, sort]
+  );
+
+  const loadedExactDupes = useMemo(() => {
+    if (!detail?.is_editable) return 0;
+    const seen = new Set<string>();
+    let count = 0;
+    for (const t of detail.tracks) {
+      if (seen.has(t.video_id)) {
+        if (t.set_video_id) count += 1;
+      } else {
+        seen.add(t.video_id);
+      }
+    }
+    return count;
+  }, [detail]);
+
+  useEffect(() => {
+    if (!removedTrackEvent) return;
+    setData((prev) =>
+      prev.id === removedTrackEvent.playlistId
+        ? {
+            ...prev,
+            tracks: prev.tracks.filter(
+              (t) => t.set_video_id !== removedTrackEvent.setVideoId
+            ),
+          }
+        : prev
+    );
+  }, [removedTrackEvent]);
 
   if (!detail) {
     return (
@@ -317,6 +851,29 @@ export function PlaylistView({
     }
   };
 
+  const loadAllTracks = async (): Promise<Track[]> => {
+    let all = [...detail.tracks];
+    let token = detail.continuation;
+    let pages = 0;
+    setLoadingAll(true);
+    try {
+      while (token && pages < 50) {
+        pages += 1;
+        const [more, next] = await api.getPlaylistContinuation(token, detail.id);
+        all = [...all, ...more];
+        token = next && next !== token ? next : null;
+      }
+      const finalTracks = all;
+      const finalCont = token;
+      setData((prev) =>
+        prev.id === detail.id ? { ...prev, tracks: finalTracks, continuation: finalCont } : prev
+      );
+      return finalTracks;
+    } finally {
+      setLoadingAll(false);
+    }
+  };
+
   const deletePlaylist = async () => {
     setDeleting(true);
     try {
@@ -354,8 +911,8 @@ export function PlaylistView({
           )}
           <div className="mt-4 flex flex-wrap items-center gap-2">
             <button
-              onClick={() => onPlayTrack(tracks[0], tracks, 0)}
-              disabled={tracks.length === 0}
+              onClick={() => onPlayTrack(sortedTracks[0], sortedTracks, 0)}
+              disabled={sortedTracks.length === 0}
               className={btnPrimary}
             >
               <Play className="w-3.5 h-3.5" fill="currentColor" />
@@ -366,6 +923,17 @@ export function PlaylistView({
               Shuffle
             </button>
             <RefreshButton loading={loading} onClick={reload} />
+            {detail.is_editable && tracks.length > 1 && (
+              <button onClick={() => setShowDedupe(true)} className={btnSecondary}>
+                <CopyMinus className="w-3.5 h-3.5" />
+                Remove duplicates
+                {loadedExactDupes > 0 && (
+                  <span className="ml-0.5 px-1.5 py-0.2 rounded-full bg-accent/20 text-accent text-[0.68rem] font-semibold tabular-nums">
+                    {loadedExactDupes}
+                  </span>
+                )}
+              </button>
+            )}
             {detail.is_editable && (
               <button
                 onClick={() => setConfirmDelete(true)}
@@ -385,27 +953,68 @@ export function PlaylistView({
         <EmptyState icon={ListMusic} title="No tracks here" description="Songs you add will show up in this list." />
       ) : (
         <div className="space-y-3">
-          <div className="relative max-w-xs">
-            <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-zinc-500 pointer-events-none" />
-            <input
-              value={filter}
-              onChange={(e) => setFilter(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Escape") setFilter("");
-              }}
-              aria-label="Search within playlist"
-              placeholder="Search within playlist..."
-              className={`${inputClass} pl-8`}
-            />
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="relative w-full max-w-xs">
+              <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-zinc-500 pointer-events-none" />
+              <input
+                value={filter}
+                onChange={(e) => setFilter(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") setFilter("");
+                }}
+                aria-label="Search within playlist"
+                placeholder="Search within playlist..."
+                className={`${inputClass} pl-8`}
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {continuation && !(sort.field === "default" && sort.dir === "asc") && (
+                <button
+                  onClick={() => {
+                    loadAllTracks().catch((err: unknown) =>
+                      onNotify(`Couldn't load all tracks: ${String(err)}`)
+                    );
+                  }}
+                  disabled={loadingAll}
+                  className="text-xs text-zinc-400 hover:text-white transition-colors inline-flex items-center gap-1.5 px-2 py-1 rounded-md hover:bg-white/[0.06]"
+                >
+                  {loadingAll && <Loader2 className="w-3 h-3 animate-spin" />}
+                  {loadingAll ? "Loading all tracks..." : `Sorting ${tracks.length} loaded · Load all`}
+                </button>
+              )}
+              <div className="relative inline-flex items-center">
+                <ArrowUpDown className="w-3.5 h-3.5 text-zinc-400 absolute left-2.5 pointer-events-none" />
+                <select
+                  value={`${sort.field}:${sort.dir}` as SortKey}
+                  onChange={(e) => {
+                    const [field, dir] = e.target.value.split(":") as [SortField, SortDir];
+                    updateSort({ field, dir });
+                  }}
+                  aria-label="Sort playlist tracks"
+                  className={`${inputClass} pl-8 pr-7 w-auto min-w-[10.5rem] cursor-pointer`}
+                >
+                  {SORT_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value} className="bg-surface-2">
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
           </div>
 
           <TrackTable
             key={browseId}
-            tracks={tracks}
+            tracks={sortedTracks}
             filter={filter}
             playlistId={detail.is_editable ? detail.id : undefined}
+            sort={sort}
+            onToggleColumnSort={toggleColumnSort}
             currentVideoId={currentVideoId}
             isPlaying={isPlaying}
+            likeOverrides={likeOverrides}
+            onLikeChanged={onLikeChanged}
             onNavigate={onNavigate}
             onPlayTrack={onPlayTrack}
             onOpenContextMenu={onOpenContextMenu}
@@ -413,14 +1022,51 @@ export function PlaylistView({
           />
 
           {continuation && (
-            <div className="flex justify-center pt-2">
-              <button onClick={loadMore} disabled={loadingMore} className={btnSecondary}>
+            <div className="flex justify-center gap-2 pt-2">
+              <button onClick={loadMore} disabled={loadingMore || loadingAll} className={btnSecondary}>
                 {loadingMore && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                 {loadingMore ? "Loading..." : "Load more tracks"}
+              </button>
+              <button
+                onClick={() => {
+                  loadAllTracks().catch((err: unknown) =>
+                    onNotify(`Couldn't load all tracks: ${String(err)}`)
+                  );
+                }}
+                disabled={loadingMore || loadingAll}
+                className={btnSecondary}
+              >
+                {loadingAll && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                {loadingAll ? "Loading all..." : "Load all"}
               </button>
             </div>
           )}
         </div>
+      )}
+
+      {showDedupe && (
+        <RemoveDuplicatesModal
+          detail={detail}
+          onLoadAllTracks={loadAllTracks}
+          onRemoved={(removedSetIds) => {
+            setData((prev) => {
+              if (prev.id !== detail.id) return prev;
+              const remaining = prev.tracks.filter(
+                (t) => !t.set_video_id || !removedSetIds.has(t.set_video_id)
+              );
+              return {
+                ...prev,
+                tracks: remaining,
+                track_count_text: prev.continuation
+                  ? prev.track_count_text
+                  : `${remaining.length} song${remaining.length === 1 ? "" : "s"}`,
+              };
+            });
+            onPlaylistsChanged();
+          }}
+          onNotify={onNotify}
+          onClose={() => setShowDedupe(false)}
+        />
       )}
 
       {confirmDelete && (

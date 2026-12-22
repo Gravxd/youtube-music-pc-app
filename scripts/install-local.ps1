@@ -85,11 +85,11 @@ if (-not (Test-Path (Join-Path $newData "google_auth.dpapi"))) {
         }
     }
 }
-$oldAuthProfile = Join-Path $env:LOCALAPPDATA "grav\YouTubeMusicV2\cache\auth_profile"
-$newAuthProfile = Join-Path $env:LOCALAPPDATA "grav\YTMDesktop\cache\auth_profile"
+$oldAuthProfile = Join-Path $env:APPDATA "grav\YouTubeMusicV2\data\auth_profile"
+$newAuthProfile = Join-Path $env:APPDATA "grav\YTMDesktop\data\auth_profile"
 if ((Test-Path $oldAuthProfile) -and -not (Test-Path $newAuthProfile)) {
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $newAuthProfile) | Out-Null
-    Copy-Item -Path $oldAuthProfile -Destination $newAuthProfile -Recurse -Force -ErrorAction SilentlyContinue
+    Move-Item -Path $oldAuthProfile -Destination $newAuthProfile -Force -ErrorAction SilentlyContinue
 }
 
 # Clean up previous "YouTube Music V2" shortcuts, registry entries, and install dir
@@ -114,11 +114,15 @@ $installedBg = Join-Path $installDir "ytmusic-background.exe"
 $installedIcon = Join-Path $installDir "icon.ico"
 $uninstallScript = Join-Path $installDir "uninstall.ps1"
 
-# Write clean per-user uninstaller
+# Write clean per-user uninstaller (also removes stored Google session & auth profile)
 @'
 $ErrorActionPreference = "SilentlyContinue"
 Get-Process -Name "ytmusic-ui","ytmusic-background" | Stop-Process -Force
 Start-Sleep -Milliseconds 400
+$dataDir = Join-Path $env:APPDATA "grav\YTMDesktop\data"
+Remove-Item (Join-Path $dataDir "google_auth.dpapi"),(Join-Path $dataDir "auth.epoch"),(Join-Path $dataDir "ipc.token") -Force
+Get-ChildItem -Path $dataDir -Filter ".yt_ck_*.tmp" | Remove-Item -Force
+Remove-Item (Join-Path $dataDir "auth_profile") -Recurse -Force
 Remove-Item (Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\YTM Desktop.lnk") -Force
 Remove-Item (Join-Path ([Environment]::GetFolderPath("Desktop")) "YTM Desktop.lnk") -Force
 Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "YTM Desktop"

@@ -1,13 +1,24 @@
 use crate::models::AudioDeviceInfo;
 
 #[cfg(windows)]
+unsafe fn pwstr_to_string_and_free(pw: windows::core::PWSTR) -> Option<String> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    let res = pw.to_string().ok();
+    if !pw.is_null() {
+        CoTaskMemFree(Some(pw.0 as *const core::ffi::c_void));
+    }
+    res
+}
+
+#[cfg(windows)]
 pub fn list_output_devices() -> Vec<AudioDeviceInfo> {
     use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
     use windows::Win32::Media::Audio::{
         eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
     };
     use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED, STGM_READ,
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
+        STGM_READ,
     };
 
     unsafe {
@@ -22,18 +33,16 @@ pub fn list_output_devices() -> Vec<AudioDeviceInfo> {
                 .GetDefaultAudioEndpoint(eRender, eConsole)
                 .ok()
                 .and_then(|d| d.GetId().ok())
-                .and_then(|pw| pw.to_string().ok());
+                .and_then(|pw| pwstr_to_string_and_free(pw));
 
-            if let Ok(collection) =
-                enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
-            {
+            if let Ok(collection) = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) {
                 let count = collection.GetCount().unwrap_or(0);
                 for i in 0..count {
                     if let Ok(dev) = collection.Item(i) {
                         let id = dev
                             .GetId()
                             .ok()
-                            .and_then(|pw| pw.to_string().ok())
+                            .and_then(|pw| pwstr_to_string_and_free(pw))
                             .unwrap_or_default();
                         let name = dev
                             .OpenPropertyStore(STGM_READ)

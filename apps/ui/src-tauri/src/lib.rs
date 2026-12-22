@@ -4,10 +4,12 @@ mod updater;
 
 use futures_util::StreamExt;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use std::process::Command;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_opener::OpenerExt;
+use tracing::{info, warn};
 use updater::{UpdateState, UpdaterManager, CURRENT_VERSION, GITHUB_REPO_URL};
 use ytmusic_core::audio_devices::list_output_devices;
 use ytmusic_core::config::AppConfig;
@@ -17,12 +19,11 @@ use ytmusic_core::ipc::{DaemonCommand, DAEMON_IPC_ADDR, IPC_TOKEN_HEADER};
 use ytmusic_core::logging::init_logging;
 use ytmusic_core::models::{
     AccountInfo, ArtistDetail, AudioDeviceInfo, HomeFeed, HomeShelf, LikeStatus, LyricsResult,
-    PlayerSnapshot, PlaylistDetail, PlaylistSummary, SearchResults, ShelfItem, Track,
+    PlayerSnapshot, PlaylistDetail, PlaylistSummary, PositionTick, SearchResults, ShelfItem, Track,
 };
 use ytmusic_core::secrets::{
-    clear_auth_session, load_auth_session, load_or_create_ipc_token, read_ipc_token, vault_path,
+    bump_auth_epoch, clear_auth_session, load_or_create_ipc_token, read_ipc_token, vault_path,
 };
-use tracing::{info, warn};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -31,8 +32,7 @@ use std::os::windows::process::CommandExt;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 fn build_innertube() -> Result<InnerTubeClient, String> {
-    let auth = load_auth_session().ok().flatten();
-    InnerTubeClient::new(auth).map_err(|e| e.to_string())
+    InnerTubeClient::from_vault().map_err(|e| e.to_string())
 }
 
 fn ipc_client() -> &'static reqwest::Client {
@@ -40,16 +40,18 @@ fn ipc_client() -> &'static reqwest::Client {
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .pool_max_idle_per_host(4)
-            .timeout(std::time::Duration::from_secs(6))
+            .timeout(std::time::Duration::from_secs(25))
             .build()
             .unwrap_or_default()
     })
 }
 
 pub async fn send_daemon_cmd_internal(cmd: DaemonCommand) -> Result<PlayerSnapshot, String> {
+    let is_shutdown = matches!(cmd, DaemonCommand::Shutdown);
     let token = read_ipc_token()
-        .or_else(|| load_or_create_ipc_token().ok())
+        .or_else(|| (!is_shutdown).then(|| load_or_create_ipc_token().ok()).flatten())
         .ok_or_else(|| "Missing daemon IPC token".to_string())?;
+
     let mut attempt = ipc_client()
         .post(format!("http://{DAEMON_IPC_ADDR}/command"))
         .header(IPC_TOKEN_HEADER, &token)
@@ -57,20 +59,29 @@ pub async fn send_daemon_cmd_internal(cmd: DaemonCommand) -> Result<PlayerSnapsh
         .send()
         .await;
 
-    if attempt.is_err() {
+    // Retry ONLY on connection failure and NEVER auto-start daemon on Shutdown
+    if !is_shutdown && attempt.as_ref().is_err_and(|e| e.is_connect()) {
         ensure_daemon_running();
         tokio::time::sleep(std::time::Duration::from_millis(650)).await;
+        let fresh_token = read_ipc_token().unwrap_or(token);
         attempt = ipc_client()
             .post(format!("http://{DAEMON_IPC_ADDR}/command"))
-            .header(IPC_TOKEN_HEADER, &token)
+            .header(IPC_TOKEN_HEADER, &fresh_token)
             .json(&cmd)
             .send()
             .await;
     }
 
-    let resp = attempt.map_err(|e| format!("Daemon unreachable: {e}"))?;
+    let resp = attempt.map_err(|e| format!("Daemon unreachable: {}", e.without_url()))?;
     if !resp.status().is_success() {
-        return Err(format!("Daemon returned HTTP {}", resp.status()));
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+            if let Some(msg) = v.get("error").and_then(|m| m.as_str()) {
+                return Err(msg.to_string());
+            }
+        }
+        return Err(format!("Daemon returned HTTP {status}"));
     }
     resp.json::<PlayerSnapshot>()
         .await
@@ -143,6 +154,8 @@ fn ensure_daemon_running() {
 fn start_daemon_sse_bridge(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let client = reqwest::Client::builder().build().unwrap_or_default();
+        let mut consecutive_failures: u32 = 0;
+
         loop {
             let Some(token) = read_ipc_token().or_else(|| load_or_create_ipc_token().ok()) else {
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
@@ -156,27 +169,56 @@ fn start_daemon_sse_bridge(app: AppHandle) {
 
             match req {
                 Ok(resp) if resp.status().is_success() => {
+                    consecutive_failures = 0;
                     let mut stream = resp.bytes_stream();
-                    let mut buf = String::new();
+                    // Buffer raw bytes until '\n' so multi-byte UTF-8 characters split across
+                    // TCP chunks are never corrupted into replacement characters.
+                    let mut raw_buf: Vec<u8> = Vec::with_capacity(8192);
+                    let mut current_event = String::new();
+                    let mut data_lines: Vec<String> = Vec::new();
+
                     while let Some(chunk_res) = stream.next().await {
                         let Ok(bytes) = chunk_res else {
                             break;
                         };
-                        buf.push_str(&String::from_utf8_lossy(&bytes));
-                        while let Some(pos) = buf.find('\n') {
-                            let line = buf[..pos].trim().to_string();
-                            buf.drain(..=pos);
-                            if let Some(json_str) = line.strip_prefix("data:") {
-                                let trimmed = json_str.trim();
-                                if let Ok(snap) = serde_json::from_str::<PlayerSnapshot>(trimmed) {
-                                    let _ = app.emit("daemon-snapshot", snap);
+                        raw_buf.extend_from_slice(&bytes);
+                        while let Some(nl_pos) = raw_buf.iter().position(|&b| b == b'\n') {
+                            let line_bytes: Vec<u8> = raw_buf.drain(..=nl_pos).collect();
+                            let line = String::from_utf8_lossy(&line_bytes);
+                            let line = line.trim_end_matches(&['\r', '\n'][..]);
+
+                            if line.is_empty() {
+                                if !data_lines.is_empty() {
+                                    let payload = data_lines.join("\n");
+                                    if current_event == "position" {
+                                        if let Ok(tick) =
+                                            serde_json::from_str::<PositionTick>(&payload)
+                                        {
+                                            let _ = app.emit("daemon-position", tick);
+                                        }
+                                    } else if let Ok(snap) =
+                                        serde_json::from_str::<PlayerSnapshot>(&payload)
+                                    {
+                                        let _ = app.emit("daemon-snapshot", snap);
+                                    }
+                                    data_lines.clear();
                                 }
+                                current_event.clear();
+                            } else if let Some(ev_name) = line.strip_prefix("event:") {
+                                current_event = ev_name.trim().to_string();
+                            } else if let Some(data_part) = line.strip_prefix("data:") {
+                                let part = data_part.strip_prefix(' ').unwrap_or(data_part);
+                                data_lines.push(part.to_string());
                             }
                         }
                     }
                 }
                 _ => {
+                    consecutive_failures = consecutive_failures.saturating_add(1);
                     let _ = app.emit("daemon-snapshot", PlayerSnapshot::default());
+                    if consecutive_failures == 3 || consecutive_failures.is_multiple_of(10) {
+                        ensure_daemon_running();
+                    }
                 }
             }
             tokio::time::sleep(std::time::Duration::from_millis(900)).await;
@@ -234,12 +276,22 @@ async fn get_account_info(app: AppHandle) -> Result<AccountInfo, String> {
 
 #[tauri::command]
 async fn sign_out(app: AppHandle) -> Result<(), String> {
+    // 1. Bump epoch first so any in-flight refresh or InnerTube cookie rotation cannot write back
+    let _ = bump_auth_epoch();
+    // 2. Close auth WebViews so WebView2 releases file locks on auth_profile
+    auth_window::close_auth_windows(&app);
+    // 3. Zero & remove DPAPI vault and reload daemon auth immediately
     clear_auth_session().map_err(|e| e.to_string())?;
-    auth_window::wipe_auth_profile_dir();
+    let _ = send_daemon_cmd_internal(DaemonCommand::ReloadAuth).await;
+    // 4. Wipe isolated WebView2 auth_profile with retries
+    auth_window::wipe_auth_profile_dir_retry()
+        .await
+        .map_err(|e| e.to_string())?;
+    // 5. Clear cached library feeds AND local search/play history
     if let Ok(db) = AppDb::open() {
         let _ = db.clear_all_cache();
+        let _ = db.clear_user_history();
     }
-    let _ = send_daemon_cmd_internal(DaemonCommand::ReloadAuth).await;
     let _ = app.emit("auth-changed", AccountInfo::default());
     Ok(())
 }
@@ -597,21 +649,18 @@ async fn get_related(video_id: String) -> Result<Vec<HomeShelf>, String> {
 
 #[tauri::command]
 async fn set_like_status(video_id: String, status: LikeStatus) -> Result<(), String> {
-    // Route through daemon if available so active queue stays synced, otherwise call directly
-    if send_daemon_cmd_internal(DaemonCommand::SetLikeStatus {
-        video_id: video_id.clone(),
-        status: status.clone(),
-    })
-    .await
-    .is_ok()
-    {
-        return Ok(());
+    // Route through daemon if reachable so active queue stays synced; propagate real errors
+    if fetch_daemon_status().await.is_some() {
+        send_daemon_cmd_internal(DaemonCommand::SetLikeStatus { video_id, status })
+            .await
+            .map(|_| ())
+    } else {
+        let client = build_innertube()?;
+        client
+            .set_like_status(&video_id, status)
+            .await
+            .map_err(|e| e.to_string())
     }
-    let client = build_innertube()?;
-    client
-        .set_like_status(&video_id, status)
-        .await
-        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -659,6 +708,12 @@ async fn add_to_playlist(playlist_id: String, video_id: String) -> Result<(), St
     Ok(())
 }
 
+#[derive(serde::Deserialize)]
+struct PlaylistRemoveItem {
+    video_id: String,
+    set_video_id: String,
+}
+
 #[tauri::command]
 async fn remove_from_playlist(
     playlist_id: String,
@@ -674,6 +729,27 @@ async fn remove_from_playlist(
         let _ = db.invalidate_cache_prefix("playlist:");
     }
     Ok(())
+}
+
+#[tauri::command]
+async fn remove_many_from_playlist(
+    playlist_id: String,
+    items: Vec<PlaylistRemoveItem>,
+) -> Result<usize, String> {
+    let client = build_innertube()?;
+    let pairs: Vec<(String, String)> = items
+        .into_iter()
+        .map(|it| (it.video_id, it.set_video_id))
+        .collect();
+    let res = client
+        .remove_many_from_playlist(&playlist_id, &pairs)
+        .await
+        .map_err(|e| e.to_string());
+    if let Ok(db) = AppDb::open() {
+        let _ = db.invalidate_cache_prefix("playlist:");
+        let _ = db.invalidate_cache_prefix("library:");
+    }
+    res
 }
 
 #[tauri::command]
@@ -694,8 +770,8 @@ fn get_config() -> Result<AppConfig, String> {
 
 #[tauri::command]
 async fn save_config(mut config: AppConfig) -> Result<(), String> {
-    // Preserve live volume/mute managed by the background daemon so saving unrelated settings
-    // never reverts volume changes made via PlayerBar, hotkeys, or Stream Deck.
+    // Preserve live volume/mute/autoplay managed by the background daemon so saving unrelated settings
+    // never reverts changes made via PlayerBar, queue drawer, hotkeys, or Stream Deck.
     if let Some(snap) = fetch_daemon_status().await {
         config.volume = snap.volume;
         config.muted = snap.muted;
@@ -703,8 +779,15 @@ async fn save_config(mut config: AppConfig) -> Result<(), String> {
         config.volume = disk.volume;
         config.muted = disk.muted;
     }
-    sync_windows_startup(config.launch_on_startup);
-    config.save().map_err(|e| e.to_string())?;
+    let launch_on_startup = config.launch_on_startup;
+    let cfg_save = config.clone();
+    tokio::task::spawn_blocking(move || {
+        sync_windows_startup(launch_on_startup);
+        cfg_save.save()
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
     let _ = send_daemon_cmd_internal(DaemonCommand::ReloadConfig).await;
     Ok(())
 }
@@ -758,15 +841,18 @@ struct YtdlpStatus {
     version: Option<String>,
 }
 
-#[tauri::command]
-fn get_ytdlp_status() -> YtdlpStatus {
+fn get_ytdlp_status_blocking() -> YtdlpStatus {
     let cfg = AppConfig::load_or_default().unwrap_or_default();
-    let managed = ytmusic_core::bin_dir().join(if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" });
+    let managed = ytmusic_core::bin_dir().join(if cfg!(windows) {
+        "yt-dlp.exe"
+    } else {
+        "yt-dlp"
+    });
     let candidate = cfg
         .custom_ytdlp_path
         .map(PathBuf::from)
-        .filter(|p| p.exists())
-        .or_else(|| managed.exists().then_some(managed));
+        .filter(|p| p.is_file())
+        .or_else(|| managed.is_file().then_some(managed));
 
     if let Some(p) = candidate {
         let mut cmd = Command::new(&p);
@@ -793,26 +879,114 @@ fn get_ytdlp_status() -> YtdlpStatus {
 }
 
 #[tauri::command]
+async fn get_ytdlp_status() -> YtdlpStatus {
+    tokio::task::spawn_blocking(get_ytdlp_status_blocking)
+        .await
+        .unwrap_or(YtdlpStatus {
+            installed: false,
+            path: None,
+            version: None,
+        })
+}
+
+#[tauri::command]
 async fn install_ytdlp() -> Result<YtdlpStatus, String> {
-    let url = if cfg!(windows) {
-        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
-    } else {
-        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp"
-    };
-    let dest = ytmusic_core::bin_dir().join(if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" });
+    const MAX_YTDLP_BYTES: usize = 100 * 1024 * 1024;
+    let bin_name = if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" };
+    let dest = ytmusic_core::bin_dir().join(bin_name);
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(120))
+        .user_agent(format!("YTMDesktop/{CURRENT_VERSION}"))
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .read_timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(|e| e.to_string())?;
-    let resp = client.get(url).send().await.map_err(|e| e.to_string())?;
+
+    // Resolve the latest release tag first so both the binary and SHA2-256SUMS come from the exact same tag
+    let latest_resp = client
+        .get("https://github.com/yt-dlp/yt-dlp/releases/latest")
+        .send()
+        .await
+        .map_err(|e| format!("Could not resolve yt-dlp release: {}", e.without_url()))?;
+    let tag_url = latest_resp.url().as_str().to_string();
+    let tag = tag_url
+        .rsplit("/tag/")
+        .next()
+        .filter(|t| !t.is_empty() && !t.contains('/') && !t.contains(".."))
+        .ok_or_else(|| "Could not determine latest yt-dlp release tag".to_string())?
+        .to_string();
+
+    let sums_url = format!("https://github.com/yt-dlp/yt-dlp/releases/download/{tag}/SHA2-256SUMS");
+    let sums_resp = client
+        .get(&sums_url)
+        .send()
+        .await
+        .map_err(|e| format!("Failed downloading yt-dlp checksums: {}", e.without_url()))?;
+    if !sums_resp.status().is_success() {
+        return Err(format!(
+            "Failed downloading yt-dlp checksums (HTTP {})",
+            sums_resp.status()
+        ));
+    }
+    let sums_text = sums_resp.text().await.map_err(|e| e.to_string())?;
+    let expected_sha = sums_text
+        .lines()
+        .find_map(|line| {
+            let mut parts = line.split_whitespace();
+            let hash = parts.next()?;
+            let name = parts.next()?.trim_start_matches('*');
+            (name == bin_name && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+                .then(|| hash.to_ascii_lowercase())
+        })
+        .ok_or_else(|| format!("No SHA-256 checksum found for {bin_name} in yt-dlp {tag}"))?;
+
+    let bin_url = format!("https://github.com/yt-dlp/yt-dlp/releases/download/{tag}/{bin_name}");
+    let resp = client
+        .get(&bin_url)
+        .send()
+        .await
+        .map_err(|e| format!("Download failed: {}", e.without_url()))?;
     if !resp.status().is_success() {
         return Err(format!("Download failed: HTTP {}", resp.status()));
     }
-    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-    let tmp = dest.with_extension("download");
-    std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, &dest).map_err(|e| e.to_string())?;
-    Ok(get_ytdlp_status())
+    if resp
+        .content_length()
+        .is_some_and(|len| len as usize > MAX_YTDLP_BYTES)
+    {
+        return Err("yt-dlp binary exceeds maximum allowed size".to_string());
+    }
+
+    let mut bytes = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res.map_err(|e| format!("Download interrupted: {e}"))?;
+        if bytes.len().saturating_add(chunk.len()) > MAX_YTDLP_BYTES {
+            return Err("yt-dlp binary exceeded maximum allowed size".to_string());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+
+    let actual_sha: String = Sha256::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if actual_sha != expected_sha {
+        return Err("yt-dlp SHA-256 checksum verification failed".to_string());
+    }
+
+    let dest_c = dest.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let tmp = dest_c.with_extension(format!("{}.download", uuid::Uuid::new_v4()));
+        std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
+        if let Err(e) = std::fs::rename(&tmp, &dest_c) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    Ok(get_ytdlp_status().await)
 }
 
 #[derive(Serialize)]
@@ -840,30 +1014,52 @@ fn dir_size(p: &std::path::Path) -> u64 {
 }
 
 #[tauri::command]
-fn get_cache_stats() -> CacheStats {
-    let db_bytes = std::fs::metadata(AppDb::db_path())
-        .map(|m| m.len())
-        .unwrap_or(0);
-    let artwork_bytes =
-        dir_size(&ytmusic_core::artwork_cache_dir()) + dir_size(&ytmusic_core::audio_cache_dir());
-    CacheStats {
-        db_bytes,
-        artwork_bytes,
+async fn get_cache_stats() -> CacheStats {
+    tokio::task::spawn_blocking(|| {
+        let db_bytes = std::fs::metadata(AppDb::db_path())
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let artwork_bytes = dir_size(&ytmusic_core::artwork_cache_dir())
+            + dir_size(&ytmusic_core::audio_cache_dir());
+        CacheStats {
+            db_bytes,
+            artwork_bytes,
+            data_dir: ytmusic_core::data_dir().to_string_lossy().to_string(),
+        }
+    })
+    .await
+    .unwrap_or(CacheStats {
+        db_bytes: 0,
+        artwork_bytes: 0,
         data_dir: ytmusic_core::data_dir().to_string_lossy().to_string(),
-    }
+    })
 }
 
 #[tauri::command]
-fn clear_cache() -> Result<(), String> {
+async fn clear_cache() -> Result<(), String> {
     if let Ok(db) = AppDb::open() {
         db.clear_all_cache().map_err(|e| e.to_string())?;
     }
-    for d in [ytmusic_core::artwork_cache_dir(), ytmusic_core::audio_cache_dir()] {
-        if d.exists() {
-            let _ = std::fs::remove_dir_all(&d);
-            let _ = std::fs::create_dir_all(&d);
+    // Ask daemon to clear audio cache safely (skipping any actively playing file); fall back if offline
+    let daemon_cleared = send_daemon_cmd_internal(DaemonCommand::ClearAudioCache)
+        .await
+        .is_ok();
+    tokio::task::spawn_blocking(move || {
+        let art = ytmusic_core::artwork_cache_dir();
+        if art.exists() {
+            let _ = std::fs::remove_dir_all(&art);
+            let _ = std::fs::create_dir_all(&art);
         }
-    }
+        if !daemon_cleared {
+            let audio = ytmusic_core::audio_cache_dir();
+            if audio.exists() {
+                let _ = std::fs::remove_dir_all(&audio);
+                let _ = std::fs::create_dir_all(&audio);
+            }
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -886,7 +1082,7 @@ fn get_update_state(updater: State<'_, UpdaterManager>) -> UpdateState {
 
 #[tauri::command]
 fn check_for_updates(app: AppHandle, updater: State<'_, UpdaterManager>) -> UpdateState {
-    updater.spawn_check(app, true);
+    updater.spawn_check(app, true, true);
     updater.current_state()
 }
 
@@ -921,25 +1117,32 @@ fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
 // --- Stream Deck Plugin Commands ---
 
 #[tauri::command]
-fn get_stream_deck_status() -> stream_deck::StreamDeckStatus {
-    stream_deck::get_status()
+async fn get_stream_deck_status() -> stream_deck::StreamDeckStatus {
+    tokio::task::spawn_blocking(stream_deck::get_status)
+        .await
+        .unwrap_or_else(|_| stream_deck::get_status())
 }
 
 #[tauri::command]
-fn install_stream_deck_plugin() -> Result<stream_deck::StreamDeckStatus, String> {
-    stream_deck::install_or_update().map_err(|e| e.to_string())
+async fn install_stream_deck_plugin() -> Result<stream_deck::StreamDeckStatus, String> {
+    tokio::task::spawn_blocking(|| stream_deck::install_or_update(true))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn uninstall_stream_deck_plugin() -> Result<stream_deck::StreamDeckStatus, String> {
-    stream_deck::uninstall().map_err(|e| e.to_string())
+async fn uninstall_stream_deck_plugin() -> Result<stream_deck::StreamDeckStatus, String> {
+    tokio::task::spawn_blocking(stream_deck::uninstall)
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
 }
 
 pub fn run() {
     init_logging("ytmusic-ui");
     tauri::Builder::default()
         .manage(UpdaterManager::default())
-        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(win) = app.get_webview_window("main") {
@@ -980,17 +1183,20 @@ pub fn run() {
             let app_refresh = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let mut interval = tokio::time::interval(std::time::Duration::from_secs(480));
-                interval.tick().await; // skip immediate tick
+                interval.tick().await;
                 loop {
                     interval.tick().await;
                     let _ = auth_window::silent_refresh_cookies(&app_refresh).await;
                 }
             });
-            // Keep an already-installed Stream Deck plugin silently in sync across app updates
-            let sd = stream_deck::get_status();
-            if sd.plugin_installed && sd.update_available {
-                let _ = stream_deck::install_or_update();
-            }
+            // Keep an already-installed Stream Deck plugin silently updated on disk without
+            // force-killing Stream Deck unexpectedly at app startup.
+            tauri::async_runtime::spawn_blocking(|| {
+                let sd = stream_deck::get_status();
+                if sd.plugin_installed && sd.update_available {
+                    let _ = stream_deck::install_or_update(false);
+                }
+            });
             // Silent background update check ~5s after launch, then every 4 hours while open
             let app_upd = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -999,7 +1205,7 @@ pub fn run() {
                     let cfg = AppConfig::load_or_default().unwrap_or_default();
                     if cfg.auto_check_updates {
                         let mgr = app_upd.state::<UpdaterManager>();
-                        mgr.spawn_check(app_upd.clone(), true);
+                        mgr.spawn_check(app_upd.clone(), true, false);
                     }
                     tokio::time::sleep(std::time::Duration::from_secs(4 * 60 * 60)).await;
                 }
@@ -1008,15 +1214,18 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if window.label() == "main" {
-                if let tauri::WindowEvent::CloseRequested { .. } = event {
-                    // When close_to_tray is enabled, the UI process exits cleanly (0 MB UI RAM!)
-                    // while ytmusic-background keeps playing audio uninterrupted in the tray.
-                    let cfg = AppConfig::load_or_default().unwrap_or_default();
-                    if !cfg.close_to_tray {
-                        tauri::async_runtime::spawn(async {
-                            let _ = send_daemon_cmd_internal(DaemonCommand::Shutdown).await;
-                        });
-                    }
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    // Closing the app always saves the current track/position and shuts down the daemon cleanly.
+                    api.prevent_close();
+                    let win = window.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_millis(1500),
+                            send_daemon_cmd_internal(DaemonCommand::Shutdown),
+                        )
+                        .await;
+                        let _ = win.destroy();
+                    });
                 }
             }
         })
@@ -1049,6 +1258,7 @@ pub fn run() {
             delete_playlist,
             add_to_playlist,
             remove_from_playlist,
+            remove_many_from_playlist,
             set_artist_subscription,
             get_config,
             save_config,

@@ -28,7 +28,7 @@ export interface Track {
 
 export interface ShelfItem {
   id: string;
-  kind: "track" | "playlist" | "album" | "artist" | "video" | string;
+  kind: "track" | "playlist" | "album" | "artist" | "video";
   title: string;
   subtitle: string;
   thumbnail_url: string | null;
@@ -42,7 +42,7 @@ export interface HomeShelf {
   title: string;
   subtitle: string | null;
   browse_id: string | null;
-  layout: "carousel" | "quick_picks" | "moods" | string;
+  layout: "carousel" | "quick_picks" | "moods";
   items: ShelfItem[];
 }
 
@@ -165,7 +165,6 @@ export interface AppConfig {
   discord_rpc_show_paused: boolean;
   discord_rpc_app_id?: string | null;
   hotkeys: HotkeyConfig;
-  close_to_tray: boolean;
   launch_on_startup: boolean;
   start_minimized: boolean;
   ui_scale: number;
@@ -207,7 +206,16 @@ export interface PlayerSnapshot {
   loudness_db: number | null;
   output_device: string | null;
   last_error: string | null;
+  error_seq?: number;
   queue_notice: string | null;
+  revision: number;
+}
+
+export interface PositionTick {
+  position_secs: number;
+  duration_secs: number;
+  is_playing: boolean;
+  is_buffering: boolean;
   revision: number;
 }
 
@@ -259,6 +267,7 @@ export type DaemonCommand =
   | { type: "play_track"; track: Track; context_tracks?: Track[]; start_index?: number }
   | { type: "play_queue_index"; index: number }
   | { type: "play_playlist"; playlist_id: string; shuffle?: boolean }
+  | { type: "start_radio"; track: Track }
   | { type: "add_to_queue"; track: Track; play_next?: boolean }
   | { type: "remove_from_queue"; index: number }
   | { type: "move_queue_item"; from: number; to: number }
