@@ -1,0 +1,41 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "YTM Desktop",
+  "version": "0.1.0",
+  "identifier": "gg.grav.ytmdesktop",
+  "build": {
+    "beforeDevCommand": "bun run dev",
+    "devUrl": "http://localhost:1430",
+    "beforeBuildCommand": "bun run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "withGlobalTauri": false,
+    "windows": [
+      {
+        "label": "main",
+        "title": "YTM Desktop",
+        "width": 1680,
+        "height": 1020,
+        "minWidth": 1000,
+        "minHeight": 640,
+        "center": true,
+        "visible": false,
+        "decorations": false,
+        "shadow": true,
+        "backgroundColor": "#030303"
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' https://www.gstatic.com https://*.googleusercontent.com https://*.ytimg.com https://*.ggpht.com https://music.youtube.com blob: data:; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "publisher": "Grav",
+    "copyright": "Copyright (c) Grav",
+    "shortDescription": "Fast, native YouTube Music desktop client.",
+    "targets": ["nsis"],
+    "icon": ["icons/icon.png", "icons/icon.ico"]
+  }
+}

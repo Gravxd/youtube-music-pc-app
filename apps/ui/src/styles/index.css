@@ -1,0 +1,104 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --ytm-accent: #ff0033;
+  --ytm-accent-rgb: 255 0 51;
+  --ytm-accent-soft: rgba(255, 0, 51, 0.14);
+}
+
+@layer base {
+  html {
+    font-size: 18px;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    overflow: hidden;
+    font-family: "Inter Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+    font-optical-sizing: auto;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+    background-color: #0a0a0a;
+    color: #f1f1f1;
+  }
+
+  :is(button, a, input, select, textarea, [tabindex], [role="button"], [role="switch"]):focus-visible {
+    outline: 2px solid var(--ytm-accent);
+    outline-offset: 2px;
+  }
+}
+
+.ytm-surface {
+  background-color: #161616;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.high-contrast .ytm-surface {
+  border-color: rgba(255, 255, 255, 0.18);
+}
+
+.reduced-motion *,
+.reduced-motion *::before,
+.reduced-motion *::after {
+  animation-duration: 0.01ms !important;
+  transition-duration: 0.01ms !important;
+}
+
+/* Slim custom scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.14);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.25);
+}
+
+/* Flat crisp range sliders */
+input[type="range"].ytm-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+input[type="range"].ytm-slider::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.14);
+}
+input[type="range"].ytm-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 12px;
+  height: 12px;
+  border-radius: 9999px;
+  background: #ffffff;
+  border: none;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.5);
+  margin-top: -4px;
+  transition: transform 0.1s ease;
+}
+input[type="range"].ytm-slider:hover::-webkit-slider-thumb {
+  transform: scale(1.15);
+}
+
+@keyframes eq-bar {
+  0%, 100% { transform: scaleY(0.3); }
+  50% { transform: scaleY(1); }
+}
+
+.eq-playing-bar {
+  transform-origin: bottom;
+  animation: eq-bar 0.8s ease-in-out infinite;
+}

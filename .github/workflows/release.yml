@@ -1,0 +1,129 @@
+name: Release YTM Desktop
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (optional — defaults to v<Cargo.toml version>)"
+        required: false
+        type: string
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Resolve Release Version
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = "${{ inputs.tag }}"
+          if (-not $tag -and "${{ github.ref_type }}" -eq "tag") {
+            $tag = "${{ github.ref_name }}"
+          }
+          if (-not $tag) {
+            $toml = Get-Content "Cargo.toml" -Raw
+            if ($toml -match 'version\s*=\s*"([^"]+)"') {
+              $tag = "v$($Matches[1])"
+            } else {
+              throw "Could not read workspace version from Cargo.toml"
+            }
+          }
+          if (-not $tag.StartsWith("v")) { $tag = "v$tag" }
+          $ver = $tag.TrimStart("v")
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "ver=$ver" >> $env:GITHUB_OUTPUT
+          Write-Output "Building YTM Desktop $tag (version $ver)"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Cache Rust Dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: youtube-music-pc-app-release-win64
+
+      - name: Cache Frontend Dependencies
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: apps/ui/node_modules
+          key: bun-win64-${{ hashFiles('apps/ui/bun.lock', 'apps/ui/package.json') }}
+
+      - name: Build UI
+        working-directory: apps/ui
+        run: |
+          bun install --frozen-lockfile --ignore-scripts
+          bun run build
+
+      - name: Run Automated Tests
+        run: cargo test --workspace --locked
+
+      - name: Build Windows Release Binaries
+        run: cargo build --release --locked -p ytmusic-daemon -p ytmusic-ui --features ytmusic-ui/custom-protocol
+
+      - name: Package Single-Click Installer, Updater Zip & Manifest
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $ver = "${{ steps.meta.outputs.ver }}"
+
+          New-Item -ItemType Directory -Force -Path "release-stage" | Out-Null
+          New-Item -ItemType Directory -Force -Path "release-out" | Out-Null
+          Copy-Item "target\release\ytmusic-ui.exe" "release-stage\"
+          Copy-Item "target\release\ytmusic-background.exe" "release-stage\"
+          Copy-Item "apps\ui\src-tauri\icons\icon.ico" "release-stage\"
+
+          # Build single-click YTMDesktop-Setup.exe via Inno Setup 6
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          & $iscc "/DAppVersion=$ver" "installer\ytmusicv2.iss"
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup build failed" }
+
+          # Package portable zip + SHA-256 manifest for the in-app auto-updater
+          $zipName = "ytm-desktop-win64-$tag.zip"
+          Compress-Archive -Path "release-stage\*" -DestinationPath $zipName -CompressionLevel Fastest -Force
+          $hash = (Get-FileHash $zipName -Algorithm SHA256).Hash.ToLower()
+
+          $manifest = @{
+            version = $ver
+            notes   = "YTM Desktop $tag"
+            url     = "https://github.com/Gravxd/youtube-music-pc-app/releases/download/$tag/$zipName"
+            sha256  = $hash
+          } | ConvertTo-Json -Depth 3
+          Set-Content -Path "latest.json" -Value $manifest -Encoding UTF8
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $zip = "ytm-desktop-win64-$tag.zip"
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag "release-out/YTMDesktop-Setup.exe" "$zip" "latest.json" --clobber
+          } else {
+            gh release create $tag `
+              "release-out/YTMDesktop-Setup.exe" `
+              "$zip" `
+              "latest.json" `
+              --target "${{ github.sha }}" `
+              --title "$tag" `
+              --generate-notes
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

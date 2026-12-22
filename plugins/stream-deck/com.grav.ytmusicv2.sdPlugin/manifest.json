@@ -1,0 +1,189 @@
+{
+  "$schema": "https://schemas.elgato.com/streamdeck/plugins/manifest.json",
+  "UUID": "com.grav.ytmusicv2",
+  "Name": "YTM Desktop",
+  "Author": "Grav",
+  "Version": "0.1.3.0",
+  "Description": "Control YTM Desktop from your Elgato Stream Deck: playback with live artwork, likes, volume, mute, and one-press playlists.",
+  "Category": "YTM Desktop",
+  "CategoryIcon": "imgs/category-icon",
+  "Icon": "imgs/plugin-icon",
+  "CodePath": "bin/plugin.js",
+  "SDKVersion": 2,
+  "Software": {
+    "MinimumVersion": "6.6"
+  },
+  "OS": [
+    {
+      "Platform": "windows",
+      "MinimumVersion": "10"
+    }
+  ],
+  "Nodejs": {
+    "Version": "20"
+  },
+  "Actions": [
+    {
+      "UUID": "com.grav.ytmusicv2.play-pause",
+      "Name": "Play / Pause",
+      "Tooltip": "Play or pause YTM Desktop, with live artwork for the current track",
+      "Icon": "imgs/play-pause-action",
+      "Controllers": ["Keypad"],
+      "DisableAutomaticStates": true,
+      "States": [
+        {
+          "Name": "Paused",
+          "Image": "imgs/play",
+          "Title": "Play",
+          "TitleAlignment": "bottom",
+          "FontSize": 11,
+          "FontStyle": "Bold"
+        },
+        {
+          "Name": "Playing",
+          "Image": "imgs/pause",
+          "Title": "Pause",
+          "TitleAlignment": "bottom",
+          "FontSize": 11,
+          "FontStyle": "Bold"
+        }
+      ]
+    },
+    {
+      "UUID": "com.grav.ytmusicv2.next",
+      "Name": "Next Track",
+      "Tooltip": "Skip to the next track in YTM Desktop",
+      "Icon": "imgs/next-action",
+      "Controllers": ["Keypad"],
+      "States": [
+        {
+          "Image": "imgs/next",
+          "Title": "Next",
+          "TitleAlignment": "bottom",
+          "FontSize": 11,
+          "FontStyle": "Bold"
+        }
+      ]
+    },
+    {
+      "UUID": "com.grav.ytmusicv2.previous",
+      "Name": "Previous Track",
+      "Tooltip": "Go back to the previous track in YTM Desktop",
+      "Icon": "imgs/previous-action",
+      "Controllers": ["Keypad"],
+      "States": [
+        {
+          "Image": "imgs/previous",
+          "Title": "Previous",
+          "TitleAlignment": "bottom",
+          "FontSize": 11,
+          "FontStyle": "Bold"
+        }
+      ]
+    },
+    {
+      "UUID": "com.grav.ytmusicv2.like",
+      "Name": "Like Track",
+      "Tooltip": "Like or unlike the current track in YTM Desktop",
+      "Icon": "imgs/like-action",
+      "Controllers": ["Keypad"],
+      "DisableAutomaticStates": true,
+      "States": [
+        {
+          "Name": "Not Liked",
+          "Image": "imgs/like",
+          "Title": "Like",
+          "TitleAlignment": "bottom",
+          "FontSize": 11,
+          "FontStyle": "Bold"
+        },
+        {
+          "Name": "Liked",
+          "Image": "imgs/liked",
+          "Title": "Liked",
+          "TitleAlignment": "bottom",
+          "FontSize": 11,
+          "FontStyle": "Bold"
+        }
+      ]
+    },
+    {
+      "UUID": "com.grav.ytmusicv2.mute",
+      "Name": "Mute",
+      "Tooltip": "Mute or unmute YTM Desktop",
+      "Icon": "imgs/mute-action",
+      "Controllers": ["Keypad"],
+      "DisableAutomaticStates": true,
+      "States": [
+        {
+          "Name": "Unmuted",
+          "Image": "imgs/volume",
+          "Title": "Mute",
+          "TitleAlignment": "bottom",
+          "FontSize": 11,
+          "FontStyle": "Bold"
+        },
+        {
+          "Name": "Muted",
+          "Image": "imgs/muted",
+          "Title": "Muted",
+          "TitleAlignment": "bottom",
+          "FontSize": 11,
+          "FontStyle": "Bold"
+        }
+      ]
+    },
+    {
+      "UUID": "com.grav.ytmusicv2.volume-dial",
+      "Name": "Volume",
+      "Tooltip": "Rotate to adjust YTM Desktop's volume, press to mute. On a key, shows the volume and toggles mute",
+      "Icon": "imgs/volume-action",
+      "Controllers": ["Encoder", "Keypad"],
+      "DisableAutomaticStates": true,
+      "Encoder": {
+        "Icon": "imgs/dial-volume",
+        "layout": "$B1",
+        "TriggerDescription": {
+          "Rotate": "Adjust volume",
+          "Push": "Mute / unmute",
+          "Touch": "Mute / unmute"
+        }
+      },
+      "States": [
+        {
+          "Name": "Unmuted",
+          "Image": "imgs/volume",
+          "Title": "Volume",
+          "TitleAlignment": "bottom",
+          "FontSize": 11,
+          "FontStyle": "Bold"
+        },
+        {
+          "Name": "Muted",
+          "Image": "imgs/muted",
+          "Title": "Muted",
+          "TitleAlignment": "bottom",
+          "FontSize": 11,
+          "FontStyle": "Bold"
+        }
+      ]
+    },
+    {
+      "UUID": "com.grav.ytmusicv2.play-playlist",
+      "Name": "Play Playlist",
+      "Tooltip": "Start a YouTube Music playlist in YTM Desktop",
+      "Icon": "imgs/playlist-action",
+      "Controllers": ["Keypad"],
+      "PropertyInspectorPath": "pi/playlist.html",
+      "States": [
+        {
+          "Image": "imgs/playlist",
+          "Title": "Playlist",
+          "TitleAlignment": "bottom",
+          "FontSize": 11,
+          "FontStyle": "Bold"
+        }
+      ]
+    }
+  ]
+}

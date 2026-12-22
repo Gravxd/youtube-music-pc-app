@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Play Playlist</title>
+    <style>
+      body {
+        margin: 0;
+        padding: 12px 16px;
+        background: #2d2d2d;
+        color: #d8d8d8;
+        font: 12px/1.4 "Segoe UI", Arial, sans-serif;
+      }
+      label {
+        display: block;
+        margin-bottom: 6px;
+      }
+      input[type="text"] {
+        box-sizing: border-box;
+        width: 100%;
+        padding: 7px 8px;
+        border: 1px solid transparent;
+        border-radius: 4px;
+        background: #1a1b20;
+        color: #fff;
+        font: inherit;
+      }
+      input[type="text"]:focus {
+        border-color: #ff0033;
+        outline: none;
+      }
+      input[type="checkbox"] {
+        margin: 0;
+        accent-color: #ff0033;
+      }
+      p {
+        margin: 6px 0 14px;
+        color: #a3a3a8;
+        font-size: 11px;
+      }
+      .check {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        margin: 0;
+      }
+    </style>
+  </head>
+  <body>
+    <label for="playlist">Playlist ID</label>
+    <input id="playlist" type="text" placeholder="PL…" spellcheck="false" autocomplete="off" />
+    <p>Paste a playlist ID or a YouTube Music playlist link.</p>
+    <label class="check"><input id="shuffle" type="checkbox" /> Shuffle</label>
+
+    <script>
+      const playlist = document.getElementById("playlist");
+      const shuffle = document.getElementById("shuffle");
+
+      function applySettings(settings) {
+        if (document.activeElement !== playlist) playlist.value = settings.playlistId || "";
+        shuffle.checked = Boolean(settings.shuffle);
+      }
+
+      // Called by the Stream Deck app once the inspector has loaded.
+      window.connectElgatoStreamDeckSocket = (port, uuid, registerEvent, info, actionInfo) => {
+        applySettings(JSON.parse(actionInfo).payload.settings || {});
+
+        const ws = new WebSocket(`ws://127.0.0.1:${port}`);
+
+        const save = () => {
+          if (ws.readyState !== WebSocket.OPEN) return;
+          ws.send(
+            JSON.stringify({
+              event: "setSettings",
+              context: uuid,
+              payload: { playlistId: playlist.value.trim(), shuffle: shuffle.checked },
+            })
+          );
+        };
+
+        ws.onopen = () => ws.send(JSON.stringify({ event: registerEvent, uuid }));
+        ws.onmessage = ({ data }) => {
+          const msg = JSON.parse(data);
+          if (msg.event === "didReceiveSettings") applySettings(msg.payload.settings || {});
+        };
+
+        playlist.addEventListener("input", save);
+        shuffle.addEventListener("change", save);
+      };
+    </script>
+  </body>
+</html>
