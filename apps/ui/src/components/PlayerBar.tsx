@@ -233,7 +233,7 @@ export const PlayerBar = memo(function PlayerBar({
 
   return (
     <footer
-      className="h-[88px] shrink-0 bg-[#121212] border-t border-white/[0.08] px-4 flex flex-col justify-center relative"
+      className="min-h-[88px] py-2.5 pt-3 shrink-0 bg-[#121212] border-t border-white/[0.08] px-4 flex flex-col justify-center relative"
       style={{
         backgroundImage:
           "linear-gradient(90deg, rgba(var(--ytm-ambient-rgb, 255 0 51), 0.1) 0%, transparent 38%, transparent 100%)",
@@ -258,7 +258,7 @@ export const PlayerBar = memo(function PlayerBar({
           if (!draggingScrubRef.current) setHoverInfo(null);
         }}
         onKeyDown={handleScrubKeyDown}
-        className={`absolute -top-2 left-0 right-0 h-5 pt-2 group touch-none select-none outline-none focus-visible:ring-1 focus-visible:ring-accent ${
+        className={`absolute -top-2.5 left-0 right-0 h-4 pt-2.5 z-20 group touch-none select-none outline-none focus-visible:ring-1 focus-visible:ring-accent ${
           track ? "cursor-pointer" : "pointer-events-none"
         }`}
       >
@@ -266,7 +266,7 @@ export const PlayerBar = memo(function PlayerBar({
         {track && hoverInfo && (
           <div
             style={{ left: `clamp(1.75rem, ${hoverInfo.pct}%, calc(100% - 1.75rem))` }}
-            className="pointer-events-none absolute -top-6 -translate-x-1/2 px-1.5 py-0.5 rounded bg-surface-3 border border-white/[0.12] text-[0.68rem] font-mono tabular-nums text-zinc-100 shadow-lg"
+            className="pointer-events-none absolute -top-5 -translate-x-1/2 px-1.5 py-0.5 rounded bg-surface-3 border border-white/[0.12] text-[0.68rem] font-mono tabular-nums text-zinc-100 shadow-lg"
           >
             {formatDuration(isScrubbing ? position : hoverInfo.secs)}
           </div>
