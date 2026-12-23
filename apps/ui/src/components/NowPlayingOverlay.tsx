@@ -57,6 +57,9 @@ export function NowPlayingOverlay({
   const [lyrics, setLyrics] = useState<LyricsResult | null>(null);
   const [lyricsLoading, setLyricsLoading] = useState(false);
   const [scrubPos, setScrubPos] = useState<number | null>(null);
+  const scrubTrackRef = useRef<HTMLDivElement>(null);
+  const scrubPosRef = useRef<number | null>(null);
+  const draggingScrubRef = useRef(false);
   const activeLineRef = useRef<HTMLButtonElement | null>(null);
 
   const track = snapshot.current_track;
@@ -341,23 +344,77 @@ export function NowPlayingOverlay({
           <span className="text-xs tabular-nums text-zinc-300 w-10 text-right">
             {formatDuration(displayPos)}
           </span>
-          <input
-            type="range"
-            min={0}
-            max={duration || 1}
-            step={0.5}
-            value={Math.min(displayPos, duration || 1)}
-            disabled={!track}
-            onChange={(e) => setScrubPos(Number(e.target.value))}
-            onMouseUp={() => {
-              if (scrubPos !== null) {
-                onSeek(scrubPos);
-                setScrubPos(null);
+          <div
+            ref={scrubTrackRef}
+            role="slider"
+            tabIndex={track ? 0 : -1}
+            aria-label="Seek timeline"
+            aria-valuemin={0}
+            aria-valuemax={Math.round(duration)}
+            aria-valuenow={Math.round(displayPos)}
+            aria-valuetext={`${formatDuration(displayPos)} of ${formatDuration(duration)}`}
+            aria-disabled={!track}
+            onPointerDown={(e) => {
+              if (!track || duration <= 0 || e.button !== 0) return;
+              e.preventDefault();
+              e.currentTarget.setPointerCapture(e.pointerId);
+              draggingScrubRef.current = true;
+              const rect = e.currentTarget.getBoundingClientRect();
+              const ratio = rect.width > 0 ? Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)) : 0;
+              const next = ratio * duration;
+              scrubPosRef.current = next;
+              setScrubPos(next);
+            }}
+            onPointerMove={(e) => {
+              if (!draggingScrubRef.current || duration <= 0) return;
+              const rect = e.currentTarget.getBoundingClientRect();
+              const ratio = rect.width > 0 ? Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)) : 0;
+              const next = ratio * duration;
+              scrubPosRef.current = next;
+              setScrubPos(next);
+            }}
+            onPointerUp={() => {
+              if (!draggingScrubRef.current) return;
+              draggingScrubRef.current = false;
+              const finalPos = scrubPosRef.current;
+              scrubPosRef.current = null;
+              setScrubPos(null);
+              if (finalPos !== null) onSeek(finalPos);
+            }}
+            onPointerCancel={() => {
+              draggingScrubRef.current = false;
+              scrubPosRef.current = null;
+              setScrubPos(null);
+            }}
+            onKeyDown={(e) => {
+              if (!track || duration <= 0) return;
+              if (e.key === "ArrowRight") {
+                e.preventDefault();
+                onSeek(Math.min(duration, displayPos + 5));
+              } else if (e.key === "ArrowLeft") {
+                e.preventDefault();
+                onSeek(Math.max(0, displayPos - 5));
               }
             }}
-            className="ytm-slider flex-1"
-            aria-label="Seek timeline"
-          />
+            className={`flex-1 py-2 group touch-none select-none outline-none ${
+              track ? "cursor-pointer" : "pointer-events-none opacity-40"
+            }`}
+          >
+            <div className="h-1.5 rounded-full bg-white/15 w-full relative">
+              <div
+                className="h-full rounded-full bg-accent relative"
+                style={{
+                  width: `${duration > 0 ? Math.min(100, Math.max(0, (displayPos / duration) * 100)) : 0}%`,
+                }}
+              >
+                <span
+                  className={`w-3.5 h-3.5 rounded-full bg-white shadow absolute right-0 top-1/2 -translate-y-1/2 translate-x-1/2 transition-transform duration-100 ${
+                    scrubPos !== null ? "scale-110" : "scale-90 group-hover:scale-105"
+                  }`}
+                />
+              </div>
+            </div>
+          </div>
           <span className="text-xs tabular-nums text-zinc-300 w-10">
             {formatDuration(duration)}
           </span>

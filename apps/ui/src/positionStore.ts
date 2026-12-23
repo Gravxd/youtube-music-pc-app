@@ -19,6 +19,24 @@ let state: PlaybackPosition = {
   updatedAt: performance.now(),
 };
 
+// Briefly ignore stale pre-seek ticks already in flight over SSE so releasing the scrubber never bounces back
+let optimisticSeekTarget: number | null = null;
+let optimisticSeekUntil = 0;
+
+function isStalePreSeekPos(incomingSecs: number): boolean {
+  if (optimisticSeekTarget === null) return false;
+  const now = performance.now();
+  if (now >= optimisticSeekUntil) {
+    optimisticSeekTarget = null;
+    return false;
+  }
+  if (Math.abs(incomingSecs - optimisticSeekTarget) <= 1.5) {
+    optimisticSeekTarget = null;
+    return false;
+  }
+  return true;
+}
+
 const listeners = new Set<() => void>();
 
 function emit() {
@@ -27,8 +45,9 @@ function emit() {
 
 export const positionStore = {
   syncFromSnapshot(snap: PlayerSnapshot) {
+    const posSecs = isStalePreSeekPos(snap.position_secs) ? state.positionSecs : snap.position_secs;
     state = {
-      positionSecs: snap.position_secs,
+      positionSecs: posSecs,
       durationSecs: snap.duration_secs,
       isPlaying: snap.is_playing,
       isBuffering: snap.is_buffering,
@@ -39,6 +58,7 @@ export const positionStore = {
   },
 
   updateTick(tick: PositionTick) {
+    if (isStalePreSeekPos(tick.position_secs)) return;
     state = {
       positionSecs: tick.position_secs,
       durationSecs: tick.duration_secs,
@@ -55,6 +75,8 @@ export const positionStore = {
       state.durationSecs > 0
         ? Math.max(0, Math.min(state.durationSecs, positionSecs))
         : Math.max(0, positionSecs);
+    optimisticSeekTarget = clamped;
+    optimisticSeekUntil = performance.now() + 450;
     state = {
       ...state,
       positionSecs: clamped,

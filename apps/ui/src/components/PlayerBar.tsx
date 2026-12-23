@@ -79,10 +79,14 @@ export const PlayerBar = memo(function PlayerBar({
 }: PlayerBarProps) {
   const pos = usePlaybackPosition();
   const [scrubPos, setScrubPos] = useState<number | null>(null);
+  const [hoverInfo, setHoverInfo] = useState<{ pct: number; secs: number } | null>(null);
   const [dragVolume, setDragVolume] = useState<number | null>(null);
   const [openMenu, setOpenMenu] = useState<"speed" | "sleep" | null>(null);
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
   const popoverRef = useRef<HTMLDivElement>(null);
+  const scrubTrackRef = useRef<HTMLDivElement>(null);
+  const scrubPosRef = useRef<number | null>(null);
+  const draggingScrubRef = useRef(false);
   const volInFlight = useRef(false);
   const pendingVol = useRef<number | null>(null);
 
@@ -91,7 +95,10 @@ export const PlayerBar = memo(function PlayerBar({
 
   // Clear any in-progress scrub whenever the active track changes
   useEffect(() => {
+    draggingScrubRef.current = false;
+    scrubPosRef.current = null;
     setScrubPos(null);
+    setHoverInfo(null);
   }, [videoId]);
 
   useEffect(() => {
@@ -112,14 +119,68 @@ export const PlayerBar = memo(function PlayerBar({
     return () => window.clearInterval(id);
   }, [snapshot.sleep_timer_ends_at]);
 
-  const commitScrub = useCallback(() => {
-    setScrubPos((current) => {
-      if (current !== null) {
-        onSeek(current);
-      }
-      return null;
-    });
-  }, [onSeek]);
+  const duration = Math.max(pos.durationSecs || snapshot.duration_secs || track?.duration_secs || 0, 0);
+
+  const calcScrubFromClientX = useCallback(
+    (clientX: number): { pct: number; secs: number } | null => {
+      const el = scrubTrackRef.current;
+      if (!el || duration <= 0) return null;
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0) return null;
+      const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+      return { pct: ratio * 100, secs: ratio * duration };
+    },
+    [duration]
+  );
+
+  const handleScrubPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!track || duration <= 0 || e.button !== 0) return;
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    draggingScrubRef.current = true;
+    const hit = calcScrubFromClientX(e.clientX);
+    if (hit) {
+      scrubPosRef.current = hit.secs;
+      setScrubPos(hit.secs);
+      setHoverInfo(hit);
+    }
+  };
+
+  const handleScrubPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!track || duration <= 0) return;
+    const hit = calcScrubFromClientX(e.clientX);
+    if (!hit) return;
+    setHoverInfo(hit);
+    if (draggingScrubRef.current) {
+      scrubPosRef.current = hit.secs;
+      setScrubPos(hit.secs);
+    }
+  };
+
+  const finishScrub = (commit: boolean) => {
+    if (!draggingScrubRef.current) return;
+    draggingScrubRef.current = false;
+    const finalPos = scrubPosRef.current;
+    scrubPosRef.current = null;
+    setScrubPos(null);
+    if (commit && finalPos !== null) {
+      onSeek(finalPos);
+    }
+  };
+
+  const handleScrubKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (!track || duration <= 0) return;
+    const cur = scrubPosRef.current ?? pos.positionSecs;
+    let next: number | null = null;
+    if (e.key === "ArrowRight" || e.key === "ArrowUp") next = Math.min(duration, cur + 5);
+    else if (e.key === "ArrowLeft" || e.key === "ArrowDown") next = Math.max(0, cur - 5);
+    else if (e.key === "Home") next = 0;
+    else if (e.key === "End") next = duration;
+    if (next !== null) {
+      e.preventDefault();
+      onSeek(next);
+    }
+  };
 
   // Coalesce rapid volume drags so at most one IPC request is in flight (latest value wins)
   const flushVolume = useCallback(async () => {
@@ -143,9 +204,9 @@ export const PlayerBar = memo(function PlayerBar({
     void flushVolume();
   };
 
-  const duration = Math.max(pos.durationSecs || snapshot.duration_secs || track?.duration_secs || 0, 0);
+  const isScrubbing = scrubPos !== null;
   const position = scrubPos ?? pos.positionSecs;
-  const progressPct = duration > 0 ? Math.min(100, (position / duration) * 100) : 0;
+  const progressPct = duration > 0 ? Math.min(100, Math.max(0, (position / duration) * 100)) : 0;
   const isBuffering = pos.isBuffering || snapshot.is_buffering;
 
   const effectiveLike = likeOverride ?? track?.like_status ?? "indifferent";
@@ -178,31 +239,60 @@ export const PlayerBar = memo(function PlayerBar({
           "linear-gradient(90deg, rgba(var(--ytm-ambient-rgb, 255 0 51), 0.1) 0%, transparent 38%, transparent 100%)",
       }}
     >
-      {/* YouTube Music signature red scrub bar along top edge */}
-      <div className="absolute top-0 left-0 right-0 h-2 group cursor-pointer">
-        <div className="h-[2px] group-hover:h-[4px] transition-all bg-white/15 w-full relative">
+      {/* YouTube Music signature red scrub bar along top edge (pointer-captured, zero-lag drag) */}
+      <div
+        ref={scrubTrackRef}
+        role="slider"
+        tabIndex={track ? 0 : -1}
+        aria-label="Seek timeline"
+        aria-valuemin={0}
+        aria-valuemax={Math.round(duration)}
+        aria-valuenow={Math.round(position)}
+        aria-valuetext={`${formatDuration(position)} of ${formatDuration(duration)}`}
+        aria-disabled={!track}
+        onPointerDown={handleScrubPointerDown}
+        onPointerMove={handleScrubPointerMove}
+        onPointerUp={() => finishScrub(true)}
+        onPointerCancel={() => finishScrub(false)}
+        onPointerLeave={() => {
+          if (!draggingScrubRef.current) setHoverInfo(null);
+        }}
+        onKeyDown={handleScrubKeyDown}
+        className={`absolute -top-2 left-0 right-0 h-5 pt-2 group touch-none select-none outline-none focus-visible:ring-1 focus-visible:ring-accent ${
+          track ? "cursor-pointer" : "pointer-events-none"
+        }`}
+      >
+        {/* Hover / drag time preview badge */}
+        {track && hoverInfo && (
           <div
-            className="h-full bg-accent transition-[width] duration-150 relative"
+            style={{ left: `clamp(1.75rem, ${hoverInfo.pct}%, calc(100% - 1.75rem))` }}
+            className="pointer-events-none absolute -top-6 -translate-x-1/2 px-1.5 py-0.5 rounded bg-surface-3 border border-white/[0.12] text-[0.68rem] font-mono tabular-nums text-zinc-100 shadow-lg"
+          >
+            {formatDuration(isScrubbing ? position : hoverInfo.secs)}
+          </div>
+        )}
+        <div
+          className={`${
+            isScrubbing ? "h-[4px]" : "h-[2px] group-hover:h-[4px]"
+          } transition-[height] duration-100 bg-white/15 w-full relative`}
+        >
+          {track && hoverInfo && !isScrubbing && (
+            <div
+              className="pointer-events-none absolute inset-y-0 left-0 bg-white/20"
+              style={{ width: `${hoverInfo.pct}%` }}
+            />
+          )}
+          <div
+            className="h-full bg-accent relative will-change-[width]"
             style={{ width: `${progressPct}%` }}
           >
-            <span className="w-3 h-3 rounded-full bg-accent absolute right-0 top-1/2 -translate-y-1/2 translate-x-1/2 opacity-0 group-hover:opacity-100 transition-opacity shadow" />
+            <span
+              className={`w-3.5 h-3.5 rounded-full bg-accent absolute right-0 top-1/2 -translate-y-1/2 translate-x-1/2 shadow transition-opacity duration-100 ${
+                isScrubbing ? "opacity-100 scale-110" : "opacity-0 group-hover:opacity-100"
+              }`}
+            />
           </div>
         </div>
-        <input
-          type="range"
-          min={0}
-          max={duration || 1}
-          step={0.5}
-          value={position}
-          disabled={!track}
-          onChange={(e) => setScrubPos(Number(e.target.value))}
-          onPointerUp={commitScrub}
-          onKeyUp={commitScrub}
-          onBlur={commitScrub}
-          aria-label="Seek timeline"
-          aria-valuetext={`${formatDuration(position)} of ${formatDuration(duration)}`}
-          className="absolute inset-0 w-full h-3 -top-1 opacity-0 cursor-pointer disabled:pointer-events-none"
-        />
       </div>
 
       <div className="flex items-center justify-between gap-4">
