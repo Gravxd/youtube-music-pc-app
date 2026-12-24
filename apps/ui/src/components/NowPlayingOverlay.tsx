@@ -21,6 +21,7 @@ import { api } from "../api";
 import type { LyricsResult, PlayerSnapshot, Route } from "../types";
 import { formatArtists, formatDuration } from "../types";
 import { Artwork, thumb } from "./HomeView";
+import { VolumeSlider } from "./PlayerBar";
 import { usePlaybackPosition } from "../utils/usePlaybackPosition";
 
 interface NowPlayingOverlayProps {
@@ -496,15 +497,10 @@ export function NowPlayingOverlay({
             >
               <VolIcon className="w-4 h-4" />
             </button>
-            <input
-              type="range"
-              min={0}
-              max={1}
-              step={0.01}
+            <VolumeSlider
               value={snapshot.muted ? 0 : snapshot.volume}
-              onChange={(e) => onVolume(Number(e.target.value))}
-              className="ytm-slider w-24"
-              aria-label="Volume"
+              onChange={onVolume}
+              className="w-24"
             />
           </div>
         </div>

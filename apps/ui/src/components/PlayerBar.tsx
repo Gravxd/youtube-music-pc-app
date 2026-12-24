@@ -54,6 +54,103 @@ interface PlayerBarProps {
 const SPEED_PRESETS = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
 const SLEEP_PRESETS = [15, 30, 45, 60];
 
+export function VolumeSlider({
+  value,
+  onChange,
+  className = "w-20 xl:w-24",
+}: {
+  value: number;
+  onChange: (vol: number) => void;
+  className?: string;
+}) {
+  const trackRef = useRef<HTMLDivElement>(null);
+  const draggingRef = useRef(false);
+  const [dragging, setDragging] = useState(false);
+
+  const calcVol = (clientX: number): number | null => {
+    const el = trackRef.current;
+    if (!el) return null;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0) return null;
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    return Math.round(ratio * 100) / 100;
+  };
+
+  const clamped = Math.max(0, Math.min(1, value));
+  const pct = clamped * 100;
+
+  return (
+    <div
+      ref={trackRef}
+      role="slider"
+      tabIndex={0}
+      aria-label="Volume"
+      aria-valuemin={0}
+      aria-valuemax={100}
+      aria-valuenow={Math.round(pct)}
+      aria-valuetext={`${Math.round(pct)}%`}
+      onPointerDown={(e) => {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        e.currentTarget.setPointerCapture(e.pointerId);
+        draggingRef.current = true;
+        setDragging(true);
+        const next = calcVol(e.clientX);
+        if (next !== null) onChange(next);
+      }}
+      onPointerMove={(e) => {
+        if (!draggingRef.current) return;
+        const next = calcVol(e.clientX);
+        if (next !== null) onChange(next);
+      }}
+      onPointerUp={() => {
+        draggingRef.current = false;
+        setDragging(false);
+      }}
+      onPointerCancel={() => {
+        draggingRef.current = false;
+        setDragging(false);
+      }}
+      onWheel={(e) => {
+        e.preventDefault();
+        const delta = e.deltaY < 0 ? 0.05 : -0.05;
+        onChange(Math.round(Math.max(0, Math.min(1, clamped + delta)) * 100) / 100);
+      }}
+      onKeyDown={(e) => {
+        if (e.key === "ArrowRight" || e.key === "ArrowUp") {
+          e.preventDefault();
+          onChange(Math.min(1, Math.round((clamped + 0.05) * 100) / 100));
+        } else if (e.key === "ArrowLeft" || e.key === "ArrowDown") {
+          e.preventDefault();
+          onChange(Math.max(0, Math.round((clamped - 0.05) * 100) / 100));
+        } else if (e.key === "Home") {
+          e.preventDefault();
+          onChange(0);
+        } else if (e.key === "End") {
+          e.preventDefault();
+          onChange(1);
+        }
+      }}
+      className={`py-2 group cursor-pointer touch-none select-none outline-none focus-visible:ring-1 focus-visible:ring-accent rounded ${className}`}
+    >
+      <div className="h-1 rounded-full bg-white/20 w-full relative">
+        <div
+          className={`h-full rounded-full relative transition-colors ${
+            dragging ? "bg-accent" : "bg-zinc-200 group-hover:bg-accent"
+          }`}
+          style={{ width: `${pct}%` }}
+        >
+          <span
+            className={`w-3 h-3 rounded-full bg-white shadow absolute right-0 top-1/2 -translate-y-1/2 translate-x-1/2 transition-opacity duration-100 ${
+              dragging ? "opacity-100 scale-110" : "opacity-0 group-hover:opacity-100"
+            }`}
+          />
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export const PlayerBar = memo(function PlayerBar({
   snapshot,
   likeOverride,
@@ -660,16 +757,10 @@ export const PlayerBar = memo(function PlayerBar({
             >
               <VolIcon className="w-4 h-4" />
             </button>
-            <input
-              type="range"
-              min={0}
-              max={1}
-              step={0.01}
+            <VolumeSlider
               value={displayedVolume}
-              onChange={(e) => handleVolumeChange(Number(e.target.value))}
-              className="ytm-slider w-20 xl:w-24"
-              aria-label="Volume"
-              aria-valuetext={`${Math.round(displayedVolume * 100)}%`}
+              onChange={handleVolumeChange}
+              className="w-20 xl:w-24"
             />
             <span className="text-xs tabular-nums text-zinc-400 w-9 text-right hidden xl:inline">
               {Math.round(displayedVolume * 100)}%

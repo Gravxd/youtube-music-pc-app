@@ -1893,7 +1893,7 @@ impl PlayerController {
                         cfg.loudness_normalization,
                         cfg.target_loudness_lufs,
                     );
-                    {
+                    let effective_seek = {
                         let mut st = me.state.write();
                         if me.generation.load(Ordering::Relaxed) != gen {
                             return;
@@ -1904,7 +1904,11 @@ impl PlayerController {
                         st.resolver_label = Some(stream.resolver.clone());
                         st.loudness_db = stream.loudness_db;
                         st.last_error = None;
-                    }
+                        st.pending_resume
+                            .take()
+                            .and_then(|(vid, pos)| (vid == track.video_id).then_some(pos))
+                            .or(resume_secs)
+                    };
                     me.has_loaded_source.store(true, Ordering::Relaxed);
                     me.audio.send(AudioCommand::LoadAndPlay {
                         stream_url: stream.url,
@@ -1914,7 +1918,7 @@ impl PlayerController {
                         duration_hint: stream
                             .duration_secs
                             .or_else(|| track.duration_secs.map(|d| d as f64)),
-                        initial_seek_secs: resume_secs,
+                        initial_seek_secs: effective_seek,
                         generation: gen,
                         start_playing,
                     });
@@ -1939,7 +1943,7 @@ impl PlayerController {
                         cfg.loudness_normalization,
                         cfg.target_loudness_lufs,
                     );
-                    {
+                    let effective_seek = {
                         let mut st = me.state.write();
                         if me.generation.load(Ordering::Relaxed) != gen {
                             return;
@@ -1950,7 +1954,11 @@ impl PlayerController {
                         st.resolver_label = Some(info.resolver.clone());
                         st.loudness_db = info.loudness_db;
                         st.last_error = None;
-                    }
+                        st.pending_resume
+                            .take()
+                            .and_then(|(vid, pos)| (vid == track.video_id).then_some(pos))
+                            .or(resume_secs)
+                    };
                     me.has_loaded_source.store(true, Ordering::Relaxed);
                     me.audio.send(AudioCommand::LoadAndPlayHybrid {
                         head_bytes,
@@ -1961,7 +1969,7 @@ impl PlayerController {
                         duration_hint: info
                             .duration_secs
                             .or_else(|| track.duration_secs.map(|d| d as f64)),
-                        initial_seek_secs: resume_secs,
+                        initial_seek_secs: effective_seek,
                         generation: gen,
                         start_playing,
                     });

@@ -18,6 +18,7 @@ import { api } from "../api";
 import type { PlayerSnapshot } from "../types";
 import { formatArtists } from "../types";
 import { Artwork, thumb } from "./HomeView";
+import { VolumeSlider } from "./PlayerBar";
 import { usePlaybackPosition } from "../utils/usePlaybackPosition";
 
 const EMPTY: PlayerSnapshot = {
@@ -211,15 +212,10 @@ export function MiniPlayer() {
                   <VolIcon className="w-3.5 h-3.5" />
                 </button>
                 {showVol && (
-                  <input
-                    type="range"
-                    min={0}
-                    max={1}
-                    step={0.02}
+                  <VolumeSlider
                     value={snap.muted ? 0 : snap.volume}
-                    onChange={(e) => send({ type: "set_volume", volume: Number(e.target.value) })}
-                    className="ytm-slider w-16"
-                    aria-label="Volume"
+                    onChange={(volume) => send({ type: "set_volume", volume })}
+                    className="w-16"
                   />
                 )}
               </div>

@@ -1374,18 +1374,31 @@ fn audio_controller_loop(
                 playing.store(false, Ordering::Relaxed);
             }
             AudioCommand::Seek(secs) => {
-                let active_gen = ring.lock().active.generation;
-                // Cancel any staged crossfade/next deck when the user manually seeks
-                cancel_next_decoder(&mut decoders, active_gen);
-                {
+                let target = secs.max(0.0);
+                let target_rate = output_rate.load(Ordering::Relaxed).max(1) as f64;
+                let active_gen = {
                     let mut r = ring.lock();
+                    let gen = r.active.generation;
+                    // Immediately flush stale pre-seek audio & lock position_frames so CPAL never
+                    // overwrites position_ms back to the old timestamp while seeking/upgrading.
+                    r.active.samples.clear();
+                    r.active.eof = false;
+                    r.active.position_frames = (target * target_rate) as u64;
+                    r.active.frac_pos = 0.0;
                     r.next = None;
                     r.crossfading = false;
                     r.crossfade_pos = 0;
                     r.crossfade_total = 0;
+                    gen
+                };
+                cancel_next_decoder(&mut decoders, active_gen);
+                dsp.lock().reset_filters();
+                position_ms.store((target * 1000.0) as u64, Ordering::Relaxed);
+                if playing.load(Ordering::Relaxed) && active_gen != 0 {
+                    buffering.store(true, Ordering::Relaxed);
                 }
                 if let Some(slot) = decoders.iter().find(|s| s.generation == active_gen) {
-                    *slot.seek_slot.lock() = Some(secs.max(0.0));
+                    *slot.seek_slot.lock() = Some(target);
                 }
             }
             AudioCommand::Stop => {
@@ -1864,7 +1877,7 @@ fn decode_media_source_loop(
 
         // Check for latest seek request (also handles initial resume seek on active deck)
         let pending_seek = seek_slot.lock().take();
-        if let Some(target_secs) = pending_seek {
+        if let Some(mut target_secs) = pending_seek {
             // If currently on non-seekable HybridInstantSource, upgrade once to the seekable backing source
             if let Some(ready) = seek_upgrade.as_ref() {
                 let (lock, cvar) = &**ready;
@@ -1912,6 +1925,10 @@ fn decode_media_source_loop(
                             }
                         }
                     }
+                }
+                // Pick up any newer seek target submitted while waiting for the backing file
+                if let Some(newer) = seek_slot.lock().take() {
+                    target_secs = newer;
                 }
             }
 
