@@ -429,7 +429,7 @@ async fn get_account_info(app: AppHandle) -> Result<AccountInfo, String> {
     // Instant (<1 ms) cached account on cold boot when vault is present, with background verification
     if client.is_authenticated() {
         if let Ok(db) = AppDb::open() {
-            if let Some((raw, age)) = db.get_cache_json_with_age("account:info", 86_400 * 7) {
+            if let Some((raw, age)) = db.get_cache_json_with_age("account:info", 86_400 * 14) {
                 if let Ok(cached) = serde_json::from_str::<AccountInfo>(&raw) {
                     if cached.signed_in {
                         if age > 300 {
@@ -587,29 +587,48 @@ async fn get_library_playlists(
     app: AppHandle,
     force_refresh: Option<bool>,
 ) -> Result<Vec<PlaylistSummary>, String> {
+    let client = build_innertube()?;
+    if !client.is_authenticated() {
+        return Ok(Vec::new());
+    }
+
     if !force_refresh.unwrap_or(false) {
         if let Ok(db) = AppDb::open() {
-            if let Some((raw, age)) = db.get_cache_json_with_age("library:playlists", 86_400 * 7) {
+            if let Some((raw, age)) = db.get_cache_json_with_age("library:playlists", 86_400 * 14) {
                 if let Ok(parsed) = serde_json::from_str::<Vec<PlaylistSummary>>(&raw) {
                     if !parsed.is_empty() {
                         // Return cached playlists in <1 ms on cold boot and refresh silently if stale
                         if age > 180 {
                             let app_bg = app.clone();
                             tauri::async_runtime::spawn(async move {
-                                if let Ok(client) = build_innertube() {
-                                    if let Ok(fresh) = client.get_library_playlists().await {
-                                        if !fresh.is_empty() {
-                                            if let Ok(db) = AppDb::open() {
-                                                if let Ok(new_raw) = serde_json::to_string(&fresh) {
-                                                    let _ = db.set_cache_json(
-                                                        "library:playlists",
-                                                        &new_raw,
-                                                    );
-                                                }
+                                let Ok(bg_client) = build_innertube() else {
+                                    return;
+                                };
+                                let mut fresh = bg_client
+                                    .get_library_playlists()
+                                    .await
+                                    .unwrap_or_default();
+                                if fresh.is_empty() {
+                                    if let Ok(info) =
+                                        auth_window::silent_refresh_cookies(&app_bg).await
+                                    {
+                                        if info.signed_in {
+                                            if let Ok(fresh_client) = build_innertube() {
+                                                fresh = fresh_client
+                                                    .get_library_playlists()
+                                                    .await
+                                                    .unwrap_or_default();
                                             }
-                                            let _ = app_bg.emit("playlists-updated", fresh);
                                         }
                                     }
+                                }
+                                if !fresh.is_empty() {
+                                    if let Ok(db) = AppDb::open() {
+                                        if let Ok(new_raw) = serde_json::to_string(&fresh) {
+                                            let _ = db.set_cache_json("library:playlists", &new_raw);
+                                        }
+                                    }
+                                    let _ = app_bg.emit("playlists-updated", fresh);
                                 }
                             });
                         }
@@ -619,24 +638,27 @@ async fn get_library_playlists(
             }
         }
     }
-    let client = build_innertube()?;
-    let mut list = client
-        .get_library_playlists()
-        .await
-        .map_err(|e| e.to_string())?;
 
-    // If empty despite having an auth profile, silently rotate Google cookies and retry once
-    if list.is_empty() {
-        if let Ok(info) = auth_window::silent_refresh_cookies(&app).await {
-            if info.signed_in {
-                let fresh_client = build_innertube()?;
-                list = fresh_client
-                    .get_library_playlists()
-                    .await
-                    .unwrap_or_default();
+    let first_attempt = client.get_library_playlists().await;
+    let list = match first_attempt {
+        Ok(l) if !l.is_empty() => l,
+        first_res => {
+            // If empty or rejected despite having an auth profile, silently rotate cookies and retry once
+            if let Ok(info) = auth_window::silent_refresh_cookies(&app).await {
+                if info.signed_in {
+                    let fresh_client = build_innertube()?;
+                    fresh_client
+                        .get_library_playlists()
+                        .await
+                        .map_err(|e| e.to_string())?
+                } else {
+                    first_res.map_err(|e| e.to_string())?
+                }
+            } else {
+                first_res.map_err(|e| e.to_string())?
             }
         }
-    }
+    };
 
     if !list.is_empty() {
         if let Ok(db) = AppDb::open() {

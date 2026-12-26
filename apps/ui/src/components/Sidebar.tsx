@@ -22,7 +22,9 @@ import { endTrackDrag, getActiveDraggedTrack, readDroppedTrack } from "../utils/
 interface SidebarProps {
   route: Route;
   playlists: PlaylistSummary[];
+  playlistsLoaded: boolean;
   account: AccountInfo;
+  accountLoaded: boolean;
   appVersion: string;
   updateState: UpdateState;
   collapsed: boolean;
@@ -37,7 +39,9 @@ interface SidebarProps {
 export const Sidebar = memo(function Sidebar({
   route,
   playlists,
+  playlistsLoaded,
   account,
+  accountLoaded,
   appVersion,
   updateState,
   collapsed,
@@ -155,7 +159,26 @@ export const Sidebar = memo(function Sidebar({
           collapsed ? "pt-2 border-t border-white/[0.08]" : ""
         }`}
       >
-        {!account.signed_in ? (
+        {!accountLoaded || (account.signed_in && !playlistsLoaded && playlists.length === 0) ? (
+          <div className="space-y-1 animate-pulse" aria-label="Loading playlists">
+            {Array.from({ length: 5 }, (_, i) => (
+              <div
+                key={i}
+                className={`flex items-center ${
+                  collapsed ? "justify-center px-0 py-1.5" : "gap-2.5 px-2 py-1.5"
+                }`}
+              >
+                <div className="w-8 h-8 rounded bg-surface-2 shrink-0" />
+                {!collapsed && (
+                  <div className="min-w-0 flex-1 space-y-1.5">
+                    <div className="h-3 w-3/4 rounded bg-surface-2" />
+                    <div className="h-2.5 w-1/2 rounded bg-surface-2" />
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        ) : !account.signed_in ? (
           !collapsed && (
             <p className="px-2.5 py-2 text-xs text-zinc-400 leading-relaxed">
               Sign in with your Google account to sync playlists and liked music.

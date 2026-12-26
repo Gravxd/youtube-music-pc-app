@@ -160,6 +160,7 @@ export default function App() {
   const [account, setAccount] = useState<AccountInfo>(EMPTY_ACCOUNT);
   const [accountLoaded, setAccountLoaded] = useState(false);
   const [playlists, setPlaylists] = useState<PlaylistSummary[]>([]);
+  const [playlistsLoaded, setPlaylistsLoaded] = useState(false);
   const [appVersion, setAppVersion] = useState("0.3.1");
   const [previousVersion, setPreviousVersion] = useState<string | null>(null);
   const [changelogOpen, setChangelogOpen] = useState(false);
@@ -390,6 +391,8 @@ export default function App() {
         if (force) {
           notify(`Couldn't refresh playlists: ${String(err)}`);
         }
+      } finally {
+        setPlaylistsLoaded(true);
       }
     },
     [notify]
@@ -438,11 +441,15 @@ export default function App() {
         .then((acct) => {
           setAccount(acct);
           setAccountLoaded(true);
-          if (acct.signed_in) return refreshPlaylists(false);
+          if (!acct.signed_in) {
+            setPlaylists([]);
+            setPlaylistsLoaded(true);
+          }
         })
         .catch(() => {
           setAccountLoaded(true);
         }),
+      refreshPlaylists(false),
     ]).finally(() => {
       window.clearTimeout(splashCeiling);
       dismissBootSplash();
@@ -487,9 +494,11 @@ export default function App() {
       setAccountLoaded(true);
       if (ev.payload.signed_in) {
         notify(`Signed in as ${ev.payload.name ?? "Google Account"}`);
-        refreshPlaylists(true);
+        setPlaylistsLoaded(false);
+        void refreshPlaylists(true);
       } else {
         setPlaylists([]);
+        setPlaylistsLoaded(true);
         setLikeOverrides({});
         notify("Signed out");
       }
@@ -515,6 +524,7 @@ export default function App() {
     const unlistenPlaylistsUpdated = listen<PlaylistSummary[]>("playlists-updated", (ev) => {
       if (Array.isArray(ev.payload) && ev.payload.length > 0) {
         setPlaylists(ev.payload);
+        setPlaylistsLoaded(true);
       }
     });
 
@@ -957,7 +967,9 @@ export default function App() {
           <Sidebar
             route={route}
             playlists={playlists}
+            playlistsLoaded={playlistsLoaded}
             account={account}
+            accountLoaded={accountLoaded}
             appVersion={appVersion}
             updateState={updateState}
             collapsed={sidebarCollapsed}
@@ -1007,7 +1019,9 @@ export default function App() {
               <LibraryView
                 initialTab={route.tab}
                 account={account}
+                accountLoaded={accountLoaded}
                 playlists={playlists}
+                playlistsLoaded={playlistsLoaded}
                 currentVideoId={currentVideoId}
                 isPlaying={snapshot.is_playing}
                 likeOverrides={likeOverrides}

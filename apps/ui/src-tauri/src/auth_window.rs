@@ -1,9 +1,11 @@
 use anyhow::{anyhow, Result};
 use chrono::Utc;
+use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tokio::sync::broadcast;
 use tracing::{info, warn};
 use url::Url;
 use ytmusic_core::innertube::InnerTubeClient;
@@ -16,13 +18,33 @@ use ytmusic_core::secrets::{
 const LOGIN_WINDOW_LABEL: &str = "google-login";
 const REFRESH_WINDOW_LABEL: &str = "google-cookie-refresh";
 
-static REFRESH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static IN_FLIGHT_REFRESH: OnceLock<Mutex<Option<broadcast::Sender<AccountInfo>>>> =
+    OnceLock::new();
 
-struct RefreshFlagGuard;
+fn refresh_slot() -> &'static Mutex<Option<broadcast::Sender<AccountInfo>>> {
+    IN_FLIGHT_REFRESH.get_or_init(|| Mutex::new(None))
+}
 
-impl Drop for RefreshFlagGuard {
+struct RefreshSlotGuard {
+    tx: Option<broadcast::Sender<AccountInfo>>,
+}
+
+impl RefreshSlotGuard {
+    fn finish(mut self, info: AccountInfo) -> AccountInfo {
+        *refresh_slot().lock() = None;
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(info.clone());
+        }
+        info
+    }
+}
+
+impl Drop for RefreshSlotGuard {
     fn drop(&mut self) {
-        REFRESH_IN_FLIGHT.store(false, Ordering::SeqCst);
+        if let Some(tx) = self.tx.take() {
+            *refresh_slot().lock() = None;
+            let _ = tx.send(AccountInfo::default());
+        }
     }
 }
 
@@ -178,8 +200,15 @@ async fn save_and_broadcast_session(
     );
 
     if let Ok(db) = ytmusic_core::db::AppDb::open() {
-        let _ = db.invalidate_cache_prefix("library:");
-        let _ = db.invalidate_cache_prefix("home:");
+        if let Ok(raw) = serde_json::to_string(&verified_info) {
+            let _ = db.set_cache_json("account:info", &raw);
+        }
+        // Only wipe library/home caches on an interactive sign-in; silent cookie rotation
+        // refreshes tokens for the same account and must keep the cold-boot SWR cache intact.
+        if emit_event {
+            let _ = db.invalidate_cache_prefix("library:");
+            let _ = db.invalidate_cache_prefix("home:");
+        }
     }
     let _ = crate::send_daemon_cmd_internal(ytmusic_core::ipc::DaemonCommand::ReloadAuth).await;
 
@@ -273,22 +302,27 @@ pub async fn silent_refresh_cookies(app: &AppHandle) -> Result<AccountInfo> {
     if !profile.exists() {
         return Ok(AccountInfo::default());
     }
-    if REFRESH_IN_FLIGHT
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-        if let Ok(c) = InnerTubeClient::from_vault() {
-            if let Ok(info) = c.get_account_info().await {
-                return Ok(info);
-            }
+    let maybe_rx = {
+        let mut slot = refresh_slot().lock();
+        if let Some(tx) = slot.as_ref() {
+            Ok(tx.subscribe())
+        } else {
+            let (tx, _) = broadcast::channel(1);
+            *slot = Some(tx.clone());
+            Err(RefreshSlotGuard { tx: Some(tx) })
         }
-        return Ok(AccountInfo::default());
-    }
-    let _guard = RefreshFlagGuard;
-    let start_epoch = current_auth_epoch();
+    };
 
-    run_silent_refresh(app, profile, start_epoch).await
+    let guard = match maybe_rx {
+        Ok(mut rx) => {
+            return Ok(rx.recv().await.unwrap_or_default());
+        }
+        Err(guard) => guard,
+    };
+
+    let start_epoch = current_auth_epoch();
+    let result = run_silent_refresh(app, profile, start_epoch).await?;
+    Ok(guard.finish(result))
 }
 
 async fn run_silent_refresh(

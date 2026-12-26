@@ -196,7 +196,9 @@ function HistoryTab(props: TabProps) {
 export function LibraryView({
   initialTab,
   account,
+  accountLoaded,
   playlists,
+  playlistsLoaded,
   currentVideoId,
   isPlaying,
   likeOverrides,
@@ -211,7 +213,9 @@ export function LibraryView({
 }: {
   initialTab?: "playlists" | "liked" | "albums" | "artists" | "history";
   account: AccountInfo;
+  accountLoaded: boolean;
   playlists: PlaylistSummary[];
+  playlistsLoaded: boolean;
   currentVideoId: string | null;
   isPlaying: boolean;
   likeOverrides?: Record<string, LikeStatus>;
@@ -244,6 +248,9 @@ export function LibraryView({
   );
 
   const renderTab = () => {
+    if (!accountLoaded && tab !== "history") {
+      return <GridSkeleton />;
+    }
     if (!account.signed_in && tab !== "history") {
       return (
         <EmptyState
@@ -260,7 +267,9 @@ export function LibraryView({
     }
     switch (tab) {
       case "playlists":
-        return playlists.length === 0 ? (
+        return !playlistsLoaded && playlists.length === 0 ? (
+          <GridSkeleton />
+        ) : playlists.length === 0 ? (
           <EmptyState icon={ListMusic} title="No playlists yet" description="Create one to start collecting songs." />
         ) : (
           <MediaGrid items={playlistItems} {...playback} />
