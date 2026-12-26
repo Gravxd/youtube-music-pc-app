@@ -14,6 +14,29 @@ export interface ReleaseNotes {
 
 export const CHANGELOG: ReleaseNotes[] = [
   {
+    version: "0.3.2",
+    date: "Stability & Playback Update",
+    headline: "Zero-Lag Scrubbing, Instant Cold-Boot Playlists & Playback Reliability Fixes",
+    changes: [
+      {
+        kind: "improved",
+        text: "Zero-lag pointer-captured scrub bar with immediate seek on new tracks, click-to-jump volume slider, and shared optimistic seek sync in Full-Screen Now Playing.",
+      },
+      {
+        kind: "fixed",
+        text: "Cold opens now keep cached playlists and Home feed intact across silent Google cookie refreshes and show loading skeletons instead of flashing \"No playlists yet.\"",
+      },
+      {
+        kind: "fixed",
+        text: "Fixed playback getting stuck loading after multiple gapless transitions followed by manual track switches, and eliminated stale Now Playing states when switching back to the app.",
+      },
+      {
+        kind: "fixed",
+        text: "Removed duplicate music-video counterparts from Up Next queues, ensured \"Play all\" queues full multi-page playlists in order, and hardened Mini-Player sync, toast notifications, and offline startup.",
+      },
+    ],
+  },
+  {
     version: "0.3.1",
     date: "Bug Fix Update",
     headline: "Instant Imported Playlists & Clean Playlist Pagination",

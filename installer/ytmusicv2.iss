@@ -1,6 +1,6 @@
 ; YTM Desktop Windows 11 Per-User Installer (no UAC admin prompt required)
 #ifndef AppVersion
-  #define AppVersion "0.3.1"
+  #define AppVersion "0.3.2"
 #endif
 
 [Setup]

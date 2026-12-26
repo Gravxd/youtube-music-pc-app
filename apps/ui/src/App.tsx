@@ -161,7 +161,7 @@ export default function App() {
   const [accountLoaded, setAccountLoaded] = useState(false);
   const [playlists, setPlaylists] = useState<PlaylistSummary[]>([]);
   const [playlistsLoaded, setPlaylistsLoaded] = useState(false);
-  const [appVersion, setAppVersion] = useState("0.3.1");
+  const [appVersion, setAppVersion] = useState("0.3.2");
   const [previousVersion, setPreviousVersion] = useState<string | null>(null);
   const [changelogOpen, setChangelogOpen] = useState(false);
   const [githubUrl, setGithubUrl] = useState("https://github.com/Gravxd/youtube-music-pc-app");

@@ -13,7 +13,7 @@ $releaseDir = Join-Path $repoRoot "target\release"
 $iconSrc = Join-Path $repoRoot "apps\ui\src-tauri\icons\icon.ico"
 $aumid = "Grav.YTMDesktop"
 $appName = "YTM Desktop"
-$version = "0.3.1"
+$version = "0.3.2"
 
 # Read version dynamically from workspace Cargo.toml
 $cargoToml = Get-Content (Join-Path $repoRoot "Cargo.toml") -Raw
