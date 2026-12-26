@@ -561,7 +561,7 @@ impl InnerTubeClient {
         playlist_id: Option<&str>,
     ) -> Result<UpNextResult> {
         let radio_pid = playlist_id
-            .map(|s| s.to_string())
+            .map(|s| s.strip_prefix("VL").unwrap_or(s).to_string())
             .unwrap_or_else(|| format!("RDAMVM{video_id}"));
         let body = json!({
             "videoId": video_id,
@@ -572,14 +572,7 @@ impl InnerTubeClient {
         });
         let resp = self.post_endpoint("next", body).await?;
 
-        let mut tracks = Vec::new();
-        let mut panel_items = Vec::new();
-        collect_by_key(&resp, "playlistPanelVideoRenderer", &mut panel_items);
-        for item in panel_items {
-            if let Some(t) = parse_panel_track(item) {
-                tracks.push(t);
-            }
-        }
+        let tracks = extract_panel_tracks(&resp);
 
         let mut lyrics_browse_id = None;
         let mut related_browse_id = None;
@@ -1692,6 +1685,68 @@ fn parse_responsive_track(item: &Value, playlist_id: Option<&str>) -> Option<Tra
     })
 }
 
+fn extract_panel_tracks(resp: &Value) -> Vec<Track> {
+    let mut tracks = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    if let Some(contents) = find_key(resp, "playlistPanelRenderer")
+        .and_then(|p| p.get("contents"))
+        .and_then(|c| c.as_array())
+    {
+        for entry in contents {
+            // Songs with a music-video counterpart come wrapped in `playlistPanelVideoWrapperRenderer`
+            // with `primaryRenderer` (audio song) and `counterpart` (music video). Only keep primary.
+            let renderer = entry.get("playlistPanelVideoRenderer").or_else(|| {
+                entry.pointer(
+                    "/playlistPanelVideoWrapperRenderer/primaryRenderer/playlistPanelVideoRenderer",
+                )
+            });
+            if let Some(item) = renderer {
+                if let Some(t) = parse_panel_track(item) {
+                    if seen.insert(t.video_id.clone()) {
+                        tracks.push(t);
+                    }
+                }
+            }
+        }
+        return tracks;
+    }
+
+    let mut panel_items = Vec::new();
+    collect_panel_video_renderers(resp, &mut panel_items);
+    for item in panel_items {
+        if let Some(t) = parse_panel_track(item) {
+            if seen.insert(t.video_id.clone()) {
+                tracks.push(t);
+            }
+        }
+    }
+    tracks
+}
+
+fn collect_panel_video_renderers<'a>(val: &'a Value, out: &mut Vec<&'a Value>) {
+    match val {
+        Value::Object(map) => {
+            if let Some(found) = map.get("playlistPanelVideoRenderer") {
+                out.push(found);
+                return;
+            }
+            for (k, v) in map {
+                if k == "counterpart" || k == "counterpartRenderer" {
+                    continue;
+                }
+                collect_panel_video_renderers(v, out);
+            }
+        }
+        Value::Array(arr) => {
+            for v in arr {
+                collect_panel_video_renderers(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn parse_panel_track(item: &Value) -> Option<Track> {
     let video_id = item.get("videoId").and_then(|v| v.as_str())?.to_string();
     let title = item
@@ -2367,5 +2422,64 @@ mod tests {
         let artists2 = parse_artists_from_runs(Some(&views_likes));
         assert_eq!(artists2.len(), 1);
         assert_eq!(artists2[0].name, "Queen");
+    }
+
+    #[test]
+    fn extract_panel_tracks_skips_music_video_counterparts() {
+        let resp = json!({
+            "contents": {
+                "singleColumnMusicWatchNextResultsRenderer": {
+                    "tabbedRenderer": {
+                        "watchNextTabbedResultsRenderer": {
+                            "tabs": [{
+                                "tabRenderer": {
+                                    "content": {
+                                        "musicQueueRenderer": {
+                                            "content": {
+                                                "playlistPanelRenderer": {
+                                                    "contents": [
+                                                        {
+                                                            "playlistPanelVideoWrapperRenderer": {
+                                                                "primaryRenderer": {
+                                                                    "playlistPanelVideoRenderer": {
+                                                                        "videoId": "song_audio_1",
+                                                                        "title": { "runs": [{ "text": "Starburster" }] },
+                                                                        "lengthText": { "runs": [{ "text": "3:42" }] }
+                                                                    }
+                                                                },
+                                                                "counterpart": [{
+                                                                    "counterpartRenderer": {
+                                                                        "playlistPanelVideoRenderer": {
+                                                                            "videoId": "song_video_1",
+                                                                            "title": { "runs": [{ "text": "Starburster" }] },
+                                                                            "lengthText": { "runs": [{ "text": "4:25" }] }
+                                                                        }
+                                                                    }
+                                                                }]
+                                                            }
+                                                        },
+                                                        {
+                                                            "playlistPanelVideoRenderer": {
+                                                                "videoId": "song_audio_2",
+                                                                "title": { "runs": [{ "text": "ZEZE" }] },
+                                                                "lengthText": { "runs": [{ "text": "3:49" }] }
+                                                            }
+                                                        }
+                                                    ]
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        });
+
+        let tracks = extract_panel_tracks(&resp);
+        let ids: Vec<&str> = tracks.iter().map(|t| t.video_id.as_str()).collect();
+        assert_eq!(ids, vec!["song_audio_1", "song_audio_2"]);
     }
 }
