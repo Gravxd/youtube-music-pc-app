@@ -85,12 +85,18 @@ async fn get_events(
         Ok::<Event, Infallible>(Event::default().data(data))
     });
 
-    let snap_stream = BroadcastStream::new(rx_snap).filter_map(|msg| match msg {
+    let controller_snap = st.controller.clone();
+    let snap_stream = BroadcastStream::new(rx_snap).filter_map(move |msg| match msg {
         Ok(snap) => {
             let data = serde_json::to_string(&snap).unwrap_or_default();
             Some(Ok::<Event, Infallible>(Event::default().data(data)))
         }
-        Err(_) => None,
+        Err(_) => {
+            // Catch up immediately on broadcast lag instead of dropping track/state changes
+            let latest = controller_snap.snapshot();
+            let data = serde_json::to_string(&latest).unwrap_or_default();
+            Some(Ok::<Event, Infallible>(Event::default().data(data)))
+        }
     });
 
     let pos_stream = BroadcastStream::new(rx_pos).filter_map(|msg| match msg {

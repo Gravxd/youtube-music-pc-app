@@ -1216,6 +1216,9 @@ fn audio_controller_loop(
                 generation,
             } => {
                 let active_gen = ring.lock().active.generation;
+                if active_gen == 0 || generation <= latest_gen || generation <= active_gen {
+                    continue;
+                }
                 cancel_next_decoder(&mut decoders, active_gen);
 
                 let dur_ms = duration_hint.map(|dh| (dh * 1000.0) as u64).unwrap_or(0);
@@ -1293,6 +1296,9 @@ fn audio_controller_loop(
                 generation,
             } => {
                 let active_gen = ring.lock().active.generation;
+                if active_gen == 0 || generation <= latest_gen || generation <= active_gen {
+                    continue;
+                }
                 cancel_next_decoder(&mut decoders, active_gen);
 
                 let dur_ms = duration_hint.map(|dh| (dh * 1000.0) as u64).unwrap_or(0);
@@ -1737,7 +1743,11 @@ where
                         }
                     }
                 } else {
-                    if is_playing && !r.active.eof && r.active.samples.len() < 2 {
+                    if is_playing
+                        && r.active.generation != 0
+                        && !r.active.eof
+                        && r.active.samples.len() < 2
+                    {
                         underrun = true;
                     }
                     for ch in 0..channels {

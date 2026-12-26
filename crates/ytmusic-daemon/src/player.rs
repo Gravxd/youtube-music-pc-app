@@ -75,6 +75,7 @@ struct QueueState {
     sleep_timer_ends_at: Option<i64>,
     sleep_timer_end_of_track: bool,
     prepared_next: Option<PreparedNext>,
+    cancelled_prepared: Option<PreparedNext>,
     staging_for_gen: Option<u64>,
     codec_label: Option<String>,
     bitrate_kbps: Option<u32>,
@@ -96,7 +97,7 @@ pub struct PlayerController {
     innertube: RwLock<InnerTubeClient>,
     audio: AudioEngineHandle,
     generation: AtomicU64,
-    next_gen_seq: AtomicU64,
+    gen_seq: AtomicU64,
     last_session_save: AtomicU64,
     last_progress_emit: AtomicU64,
     has_loaded_source: AtomicBool,
@@ -204,6 +205,7 @@ impl PlayerController {
             sleep_timer_ends_at: None,
             sleep_timer_end_of_track: false,
             prepared_next: None,
+            cancelled_prepared: None,
             staging_for_gen: None,
             codec_label: None,
             bitrate_kbps: None,
@@ -225,7 +227,7 @@ impl PlayerController {
             innertube: RwLock::new(innertube),
             audio,
             generation: AtomicU64::new(0),
-            next_gen_seq: AtomicU64::new(1_000_000),
+            gen_seq: AtomicU64::new(1),
             last_session_save: AtomicU64::new(0),
             last_progress_emit: AtomicU64::new(0),
             has_loaded_source: AtomicBool::new(false),
@@ -292,6 +294,18 @@ impl PlayerController {
         });
 
         (controller, audio_ev_rx)
+    }
+
+    /// Allocates a strictly monotonic generation ID shared by manual loads and gapless transitions
+    /// so `generation` never rewinds below `audio.rs`'s `latest_gen`.
+    fn alloc_generation(&self) -> u64 {
+        self.gen_seq.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn advance_generation(&self) -> u64 {
+        let gen = self.alloc_generation();
+        self.generation.store(gen, Ordering::Relaxed);
+        gen
     }
 
     fn build_saved_session_state(&self) -> Option<SavedSessionState> {
@@ -583,21 +597,13 @@ impl PlayerController {
         };
 
         let (next_idx, track) = target;
-        let unique_next_gen = self.next_gen_seq.fetch_add(1, Ordering::Relaxed);
+        let unique_next_gen = self.alloc_generation();
 
         let me = self.clone();
         tokio::spawn(async move {
             let client = me.innertube.read().clone();
             let cfg = me.config.read().clone();
             let resolved = StreamResolver::resolve_instant(&track.video_id, &client, &cfg).await;
-
-            // Abort if active track changed or sleep timer end-of-track was armed while resolving
-            if me.generation.load(Ordering::Relaxed) != active_gen {
-                return;
-            }
-            if me.state.read().sleep_timer_end_of_track {
-                return;
-            }
 
             match resolved {
                 Ok(ResolvedAudio::Direct(stream)) => {
@@ -615,7 +621,15 @@ impl PlayerController {
                         resolver_label: Some(stream.resolver.clone()),
                         loudness_db: stream.loudness_db,
                     };
-                    me.state.write().prepared_next = Some(prep);
+                    {
+                        let mut st = me.state.write();
+                        if me.generation.load(Ordering::Relaxed) != active_gen
+                            || st.sleep_timer_end_of_track
+                        {
+                            return;
+                        }
+                        st.prepared_next = Some(prep);
+                    }
                     me.audio.send(AudioCommand::PrepareNext {
                         stream_url: stream.url,
                         mime_type: stream.mime_type,
@@ -647,7 +661,15 @@ impl PlayerController {
                         resolver_label: Some(info.resolver.clone()),
                         loudness_db: info.loudness_db,
                     };
-                    me.state.write().prepared_next = Some(prep);
+                    {
+                        let mut st = me.state.write();
+                        if me.generation.load(Ordering::Relaxed) != active_gen
+                            || st.sleep_timer_end_of_track
+                        {
+                            return;
+                        }
+                        st.prepared_next = Some(prep);
+                    }
                     me.audio.send(AudioCommand::PrepareNextHybrid {
                         head_bytes,
                         total_len,
@@ -733,12 +755,26 @@ impl PlayerController {
             } => {
                 let transitioned_track = {
                     let mut st = self.state.write();
-                    let Some(prep) = st.prepared_next.take() else {
+                    let prep = if st
+                        .prepared_next
+                        .as_ref()
+                        .is_some_and(|p| p.generation == generation)
+                    {
+                        st.cancelled_prepared = None;
+                        st.prepared_next.take()
+                    } else if st
+                        .cancelled_prepared
+                        .as_ref()
+                        .is_some_and(|p| p.generation == generation)
+                    {
+                        // CPAL promoted r.next just before CancelNext arrived — stay in sync
+                        st.cancelled_prepared.take()
+                    } else {
+                        None
+                    };
+                    let Some(prep) = prep else {
                         return;
                     };
-                    if prep.generation != generation {
-                        return;
-                    }
                     self.generation.store(generation, Ordering::Relaxed);
                     self.has_loaded_source.store(true, Ordering::Relaxed);
                     let resolved_idx = if st
@@ -1014,7 +1050,9 @@ impl PlayerController {
 
     fn invalidate_staged_next(&self) {
         let mut st = self.state.write();
-        st.prepared_next = None;
+        if let Some(prev) = st.prepared_next.take() {
+            st.cancelled_prepared = Some(prev);
+        }
         st.staging_for_gen = None;
         drop(st);
         self.audio.send(AudioCommand::CancelNext);
@@ -1140,7 +1178,7 @@ impl PlayerController {
                     st.last_error = None;
                     st.pending_resume = None;
                     st.playlist_load_id = st.playlist_load_id.wrapping_add(1);
-                    let gen = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
+                    let gen = self.advance_generation();
                     (gen, st.playlist_load_id)
                 };
                 self.broadcast();
@@ -1303,7 +1341,7 @@ impl PlayerController {
                             } else if index == cur {
                                 st.pending_resume = None;
                                 if st.queue.is_empty() {
-                                    self.generation.fetch_add(1, Ordering::Relaxed);
+                                    self.advance_generation();
                                     st.index = None;
                                     st.resolving = false;
                                     self.has_loaded_source.store(false, Ordering::Relaxed);
@@ -1698,7 +1736,7 @@ impl PlayerController {
                     *self.innertube.write() = client;
                     if !authed {
                         // Signed out: stop playback and clear in-memory session so it isn't re-persisted
-                        self.generation.fetch_add(1, Ordering::Relaxed);
+                        self.advance_generation();
                         self.has_loaded_source.store(false, Ordering::Relaxed);
                         self.want_playing.store(false, Ordering::Relaxed);
                         self.audio.send(AudioCommand::Stop);
@@ -1709,6 +1747,9 @@ impl PlayerController {
                             st.original_queue.clear();
                             st.index = None;
                             st.resolving = false;
+                            st.prepared_next = None;
+                            st.cancelled_prepared = None;
+                            st.staging_for_gen = None;
                             st.pending_resume = None;
                             st.current_artwork_bytes = None;
                         }
@@ -1846,12 +1887,13 @@ impl PlayerController {
                     .then_some(pos)
             });
             // Bump generation under the state write lock so index and generation always match
-            let gen = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
+            let gen = self.advance_generation();
             st.index = Some(index);
             st.resolving = true;
             st.last_error = None;
             st.queue_notice = None;
             st.prepared_next = None;
+            st.cancelled_prepared = None;
             st.staging_for_gen = None;
             let dur = {
                 let d = self.audio.duration_secs();

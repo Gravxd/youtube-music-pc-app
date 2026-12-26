@@ -199,6 +199,8 @@ export default function App() {
   } | null>(null);
 
   const artworkRgbCacheRef = useRef<Map<string, [number, number, number]>>(new Map());
+  const snapshotRevisionRef = useRef(0);
+  const resyncInFlightRef = useRef(false);
 
   const notify = useCallback((msg: string) => {
     setToast(msg);
@@ -219,6 +221,7 @@ export default function App() {
       if (!daemonRestarted && next.revision < prev.revision) {
         return prev;
       }
+      snapshotRevisionRef.current = next.revision;
       positionStore.syncFromSnapshot(next);
       return next;
     });
@@ -480,12 +483,34 @@ export default function App() {
     api.getGithubUrl().then(setGithubUrl).catch(() => {});
     api.getUpdateState().then(setUpdateState).catch(() => {});
 
+    const resyncSnapshot = () => {
+      if (resyncInFlightRef.current) return;
+      resyncInFlightRef.current = true;
+      api
+        .getPlayerSnapshot()
+        .then(applySnapshot)
+        .catch(() => {})
+        .finally(() => {
+          resyncInFlightRef.current = false;
+        });
+    };
+
     const unlistenSnap = listen<PlayerSnapshot>("daemon-snapshot", (ev) => {
       applySnapshot(ev.payload);
     });
     const unlistenPos = listen<PositionTick>("daemon-position", (ev) => {
       positionStore.updateTick(ev.payload);
+      // If a snapshot event was missed while backgrounded, pull fresh state immediately
+      if (ev.payload.revision > snapshotRevisionRef.current) {
+        resyncSnapshot();
+      }
     });
+    const onFocus = () => resyncSnapshot();
+    const onVisibility = () => {
+      if (!document.hidden) resyncSnapshot();
+    };
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisibility);
     const unlistenUpdate = listen<UpdateState>("update-state", (ev) => {
       setUpdateState(ev.payload);
     });
@@ -529,6 +554,8 @@ export default function App() {
     });
 
     return () => {
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisibility);
       unlistenSnap.then((u) => u()).catch(() => {});
       unlistenPos.then((u) => u()).catch(() => {});
       unlistenUpdate.then((u) => u()).catch(() => {});
