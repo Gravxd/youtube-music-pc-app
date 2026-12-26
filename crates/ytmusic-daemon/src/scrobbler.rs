@@ -33,8 +33,9 @@ pub fn spawn_scrobbler(controller: Arc<PlayerController>, reload_notify: Arc<Not
                         continue;
                     }
 
-                    let snap = controller.snapshot();
-                    let Some(track) = snap.current_track else {
+                    let (is_playing, playback_speed, duration_secs, current_track) =
+                        controller.scrobbler_state();
+                    let Some(track) = current_track else {
                         active_vid = None;
                         listened_secs = 0.0;
                         scrobbled = false;
@@ -50,7 +51,7 @@ pub fn spawn_scrobbler(controller: Arc<PlayerController>, reload_notify: Arc<Not
                         now_playing_sent = false;
                     }
 
-                    if !snap.is_playing {
+                    if !is_playing {
                         continue;
                     }
 
@@ -59,11 +60,9 @@ pub fn spawn_scrobbler(controller: Arc<PlayerController>, reload_notify: Arc<Not
                         send_now_playing(&creds, lfm_on, lb_on, &track).await;
                     }
 
-                    listened_secs += 2.0 * (snap.playback_speed.clamp(0.5, 2.0) as f64);
+                    listened_secs += 2.0 * (playback_speed.clamp(0.5, 2.0) as f64);
 
-                    let dur = snap
-                        .duration_secs
-                        .max(track.duration_secs.unwrap_or(0) as f64);
+                    let dur = duration_secs.max(track.duration_secs.unwrap_or(0) as f64);
                     // Standard scrobble threshold: track >= 30s and listened for min(half, 4 min)
                     let threshold = (dur * 0.5).clamp(30.0, 240.0);
                     if !scrobbled && dur >= 30.0 && listened_secs >= threshold {

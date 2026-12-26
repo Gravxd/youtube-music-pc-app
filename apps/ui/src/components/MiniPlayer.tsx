@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
   Loader2,
@@ -15,7 +15,7 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api";
-import type { PlayerSnapshot } from "../types";
+import type { PlayerSnapshot, PositionTick } from "../types";
 import { formatArtists } from "../types";
 import { Artwork, thumb } from "./HomeView";
 import { VolumeSlider } from "./PlayerBar";
@@ -41,6 +41,7 @@ const EMPTY: PlayerSnapshot = {
   loudness_db: null,
   output_device: null,
   last_error: null,
+  error_seq: 0,
   queue_notice: null,
   playback_speed: 1.0,
   sleep_timer_ends_at: null,
@@ -52,32 +53,107 @@ const EMPTY: PlayerSnapshot = {
 export function MiniPlayer() {
   const [snap, setSnap] = useState<PlayerSnapshot>(EMPTY);
   const [showVol, setShowVol] = useState(false);
+  const [dragVolume, setDragVolume] = useState<number | null>(null);
+  const revRef = useRef(0);
+  const resyncInFlightRef = useRef(false);
+  const volInFlightRef = useRef(false);
+  const pendingVolRef = useRef<number | null>(null);
+
+  const applySnap = useCallback((next: PlayerSnapshot) => {
+    setSnap((prev) => {
+      if (!next.daemon_running) {
+        if (!prev.current_track && next.current_track) {
+          return next;
+        }
+        return { ...prev, daemon_running: false, is_playing: false, is_buffering: false };
+      }
+      const restarted = !prev.daemon_running || (next.revision <= 3 && prev.revision > 10);
+      if (!restarted && next.revision < prev.revision) {
+        return prev;
+      }
+      revRef.current = next.revision;
+      return next;
+    });
+  }, []);
 
   useEffect(() => {
     // Keep crisp native sizing regardless of main window's font scale
     document.documentElement.style.fontSize = "16px";
-    api.getPlayerSnapshot().then(setSnap).catch(() => {});
-    const unlisten = listen<PlayerSnapshot>("daemon-snapshot", (ev) => {
-      setSnap(ev.payload);
-    });
-    return () => {
-      unlisten.then((u) => u()).catch(() => {});
+    api.getPlayerSnapshot().then(applySnap).catch(() => {});
+    const resync = () => {
+      if (resyncInFlightRef.current) return;
+      resyncInFlightRef.current = true;
+      api
+        .getPlayerSnapshot()
+        .then((next) => {
+          if (next.daemon_running) {
+            applySnap(next);
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          resyncInFlightRef.current = false;
+        });
     };
-  }, []);
+    const unlistenSnap = listen<PlayerSnapshot>("daemon-snapshot", (ev) => {
+      applySnap(ev.payload);
+    });
+    const unlistenPos = listen<PositionTick>("daemon-position", (ev) => {
+      if (ev.payload.revision > revRef.current) {
+        resync();
+      }
+    });
+    const onFocus = () => resync();
+    const onVis = () => {
+      if (!document.hidden) resync();
+    };
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVis);
+      unlistenSnap.then((u) => u()).catch(() => {});
+      unlistenPos.then((u) => u()).catch(() => {});
+    };
+  }, [applySnap]);
 
   const track = snap.current_track;
   const { position, duration } = usePlaybackPosition(snap, 250);
   const pct = duration > 0 ? Math.min(100, (position / duration) * 100) : 0;
   const liked = track?.like_status === "liked";
 
-  const send = (cmd: Parameters<typeof api.sendCommand>[0]) => {
-    api.sendCommand(cmd).then(setSnap).catch(() => {});
+  const send = useCallback(
+    (cmd: Parameters<typeof api.sendCommand>[0]) =>
+      api.sendCommand(cmd).then(applySnap).catch(() => {}),
+    [applySnap]
+  );
+
+  const flushVolume = useCallback(async () => {
+    if (volInFlightRef.current) return;
+    volInFlightRef.current = true;
+    try {
+      while (pendingVolRef.current !== null) {
+        const next = pendingVolRef.current;
+        pendingVolRef.current = null;
+        await send({ type: "set_volume", volume: next });
+      }
+    } finally {
+      volInFlightRef.current = false;
+      setDragVolume(null);
+    }
+  }, [send]);
+
+  const handleVolumeChange = (volume: number) => {
+    setDragVolume(volume);
+    pendingVolRef.current = volume;
+    void flushVolume();
   };
 
+  const displayedVolume = dragVolume ?? (snap.muted ? 0 : snap.volume);
   const VolIcon =
-    snap.muted || snap.volume === 0
+    (dragVolume === null && snap.muted) || displayedVolume === 0
       ? VolumeX
-      : snap.volume < 0.5
+      : displayedVolume < 0.5
         ? Volume1
         : Volume2;
 
@@ -213,8 +289,8 @@ export function MiniPlayer() {
                 </button>
                 {showVol && (
                   <VolumeSlider
-                    value={snap.muted ? 0 : snap.volume}
-                    onChange={(volume) => send({ type: "set_volume", volume })}
+                    value={displayedVolume}
+                    onChange={handleVolumeChange}
                     className="w-16"
                   />
                 )}

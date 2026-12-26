@@ -77,6 +77,7 @@ struct QueueState {
     prepared_next: Option<PreparedNext>,
     cancelled_prepared: Option<PreparedNext>,
     staging_for_gen: Option<u64>,
+    stage_token: u64,
     codec_label: Option<String>,
     bitrate_kbps: Option<u32>,
     resolver_label: Option<String>,
@@ -97,6 +98,7 @@ pub struct PlayerController {
     innertube: RwLock<InnerTubeClient>,
     audio: AudioEngineHandle,
     generation: AtomicU64,
+    loaded_generation: AtomicU64,
     gen_seq: AtomicU64,
     last_session_save: AtomicU64,
     last_progress_emit: AtomicU64,
@@ -207,6 +209,7 @@ impl PlayerController {
             prepared_next: None,
             cancelled_prepared: None,
             staging_for_gen: None,
+            stage_token: 0,
             codec_label: None,
             bitrate_kbps: None,
             resolver_label: None,
@@ -227,6 +230,7 @@ impl PlayerController {
             innertube: RwLock::new(innertube),
             audio,
             generation: AtomicU64::new(0),
+            loaded_generation: AtomicU64::new(0),
             gen_seq: AtomicU64::new(1),
             last_session_save: AtomicU64::new(0),
             last_progress_emit: AtomicU64::new(0),
@@ -405,6 +409,19 @@ impl PlayerController {
         )
     }
 
+    /// Lightweight playback snapshot for scrobbling without cloning the queue.
+    pub fn scrobbler_state(&self) -> (bool, f32, f64, Option<Track>) {
+        let st = self.state.read();
+        let current = st.index.and_then(|i| st.queue.get(i)).cloned();
+        let dur_audio = self.audio.duration_secs();
+        let dur = if dur_audio > 0.5 {
+            dur_audio
+        } else {
+            current.as_ref().and_then(|t| t.duration_secs).unwrap_or(0) as f64
+        };
+        (self.audio.is_playing(), st.playback_speed, dur, current)
+    }
+
     pub fn snapshot(&self) -> PlayerSnapshot {
         let st = self.state.read();
         let cfg = self.config.read();
@@ -546,6 +563,7 @@ impl PlayerController {
             let near_end = dur > 5.0 && (dur - pos) <= lead_secs;
             let ready_to_stage = want_seamless
                 && near_end
+                && !st.resolving
                 && !st.sleep_timer_end_of_track
                 && st.prepared_next.is_none()
                 && st.staging_for_gen != Some(active_gen)
@@ -583,7 +601,8 @@ impl PlayerController {
     fn stage_next_track_for_seamless(self: &Arc<Self>, active_gen: u64) {
         let target = {
             let mut st = self.state.write();
-            if st.staging_for_gen == Some(active_gen) || st.prepared_next.is_some() {
+            if st.resolving || st.staging_for_gen == Some(active_gen) || st.prepared_next.is_some()
+            {
                 return;
             }
             let Some(next_idx) = Self::resolve_next_index(&st) else {
@@ -593,10 +612,11 @@ impl PlayerController {
                 return;
             };
             st.staging_for_gen = Some(active_gen);
-            (next_idx, track)
+            st.stage_token = st.stage_token.wrapping_add(1);
+            (next_idx, track, st.stage_token)
         };
 
-        let (next_idx, track) = target;
+        let (next_idx, track, my_stage_token) = target;
         let unique_next_gen = self.alloc_generation();
 
         let me = self.clone();
@@ -621,15 +641,16 @@ impl PlayerController {
                         resolver_label: Some(stream.resolver.clone()),
                         loudness_db: stream.loudness_db,
                     };
+                    let mut st = me.state.write();
+                    if me.generation.load(Ordering::Relaxed) != active_gen
+                        || st.stage_token != my_stage_token
+                        || st.resolving
+                        || st.sleep_timer_end_of_track
                     {
-                        let mut st = me.state.write();
-                        if me.generation.load(Ordering::Relaxed) != active_gen
-                            || st.sleep_timer_end_of_track
-                        {
-                            return;
-                        }
-                        st.prepared_next = Some(prep);
+                        return;
                     }
+                    st.prepared_next = Some(prep);
+                    // Send under the state lock so a concurrent CancelNext cannot overtake PrepareNext
                     me.audio.send(AudioCommand::PrepareNext {
                         stream_url: stream.url,
                         mime_type: stream.mime_type,
@@ -661,15 +682,15 @@ impl PlayerController {
                         resolver_label: Some(info.resolver.clone()),
                         loudness_db: info.loudness_db,
                     };
+                    let mut st = me.state.write();
+                    if me.generation.load(Ordering::Relaxed) != active_gen
+                        || st.stage_token != my_stage_token
+                        || st.resolving
+                        || st.sleep_timer_end_of_track
                     {
-                        let mut st = me.state.write();
-                        if me.generation.load(Ordering::Relaxed) != active_gen
-                            || st.sleep_timer_end_of_track
-                        {
-                            return;
-                        }
-                        st.prepared_next = Some(prep);
+                        return;
                     }
+                    st.prepared_next = Some(prep);
                     me.audio.send(AudioCommand::PrepareNextHybrid {
                         head_bytes,
                         total_len,
@@ -776,6 +797,7 @@ impl PlayerController {
                         return;
                     };
                     self.generation.store(generation, Ordering::Relaxed);
+                    self.loaded_generation.store(generation, Ordering::Relaxed);
                     self.has_loaded_source.store(true, Ordering::Relaxed);
                     let resolved_idx = if st
                         .queue
@@ -811,6 +833,10 @@ impl PlayerController {
                 self.schedule_post_start_tasks();
             }
             AudioEvent::TrackEnded { generation } => {
+                if generation == self.loaded_generation.load(Ordering::Relaxed) {
+                    self.loaded_generation.store(0, Ordering::Relaxed);
+                    self.has_loaded_source.store(false, Ordering::Relaxed);
+                }
                 if generation == self.generation.load(Ordering::Relaxed) {
                     self.has_loaded_source.store(false, Ordering::Relaxed);
                     // Spawn track advancement so slow radio fetches never block the audio event dispatcher
@@ -824,6 +850,10 @@ impl PlayerController {
                 generation,
                 message,
             } => {
+                if generation == self.loaded_generation.load(Ordering::Relaxed) {
+                    self.loaded_generation.store(0, Ordering::Relaxed);
+                    self.has_loaded_source.store(false, Ordering::Relaxed);
+                }
                 if generation == self.generation.load(Ordering::Relaxed) {
                     warn!("Audio engine error: {message}");
                     self.has_loaded_source.store(false, Ordering::Relaxed);
@@ -1054,7 +1084,7 @@ impl PlayerController {
             st.cancelled_prepared = Some(prev);
         }
         st.staging_for_gen = None;
-        drop(st);
+        st.stage_token = st.stage_token.wrapping_add(1);
         self.audio.send(AudioCommand::CancelNext);
     }
 
@@ -1103,6 +1133,7 @@ impl PlayerController {
                 track,
                 context_tracks,
                 start_index,
+                shuffle,
             } => {
                 if !is_valid_video_id(&track.video_id) {
                     return Err("Invalid track video ID".to_string());
@@ -1112,6 +1143,9 @@ impl PlayerController {
                     st.last_error = None;
                     st.pending_resume = None;
                     st.playlist_load_id = st.playlist_load_id.wrapping_add(1);
+                    if let Some(shuf) = shuffle {
+                        st.shuffle = shuf;
+                    }
                     if let Some(ctx) = context_tracks {
                         if !ctx.is_empty() {
                             st.original_queue = ctx.clone();
@@ -1177,8 +1211,13 @@ impl PlayerController {
                     st.resolving = true;
                     st.last_error = None;
                     st.pending_resume = None;
+                    st.prepared_next = None;
+                    st.cancelled_prepared = None;
+                    st.staging_for_gen = None;
+                    st.stage_token = st.stage_token.wrapping_add(1);
                     st.playlist_load_id = st.playlist_load_id.wrapping_add(1);
                     let gen = self.advance_generation();
+                    self.audio.send(AudioCommand::CancelNext);
                     (gen, st.playlist_load_id)
                 };
                 self.broadcast();
@@ -1284,6 +1323,13 @@ impl PlayerController {
                         }
                         Ok(_) => {
                             let mut st = me.state.write();
+                            if me.generation.load(Ordering::Relaxed) != expected_gen {
+                                return;
+                            }
+                            let loaded_gen = me.loaded_generation.load(Ordering::Relaxed);
+                            if me.has_loaded_source.load(Ordering::Relaxed) && loaded_gen > 0 {
+                                me.generation.store(loaded_gen, Ordering::Relaxed);
+                            }
                             st.resolving = false;
                             st.last_error = Some("Playlist is empty".to_string());
                             st.error_seq = st.error_seq.saturating_add(1);
@@ -1292,6 +1338,13 @@ impl PlayerController {
                         }
                         Err(e) => {
                             let mut st = me.state.write();
+                            if me.generation.load(Ordering::Relaxed) != expected_gen {
+                                return;
+                            }
+                            let loaded_gen = me.loaded_generation.load(Ordering::Relaxed);
+                            if me.has_loaded_source.load(Ordering::Relaxed) && loaded_gen > 0 {
+                                me.generation.store(loaded_gen, Ordering::Relaxed);
+                            }
                             st.resolving = false;
                             st.last_error = Some(format!("Failed loading playlist: {e}"));
                             st.error_seq = st.error_seq.saturating_add(1);
@@ -1342,6 +1395,7 @@ impl PlayerController {
                                 st.pending_resume = None;
                                 if st.queue.is_empty() {
                                     self.advance_generation();
+                                    self.loaded_generation.store(0, Ordering::Relaxed);
                                     st.index = None;
                                     st.resolving = false;
                                     self.has_loaded_source.store(false, Ordering::Relaxed);
@@ -1737,6 +1791,7 @@ impl PlayerController {
                     if !authed {
                         // Signed out: stop playback and clear in-memory session so it isn't re-persisted
                         self.advance_generation();
+                        self.loaded_generation.store(0, Ordering::Relaxed);
                         self.has_loaded_source.store(false, Ordering::Relaxed);
                         self.want_playing.store(false, Ordering::Relaxed);
                         self.audio.send(AudioCommand::Stop);
@@ -1750,6 +1805,7 @@ impl PlayerController {
                             st.prepared_next = None;
                             st.cancelled_prepared = None;
                             st.staging_for_gen = None;
+                            st.stage_token = st.stage_token.wrapping_add(1);
                             st.pending_resume = None;
                             st.current_artwork_bytes = None;
                         }
@@ -1895,6 +1951,7 @@ impl PlayerController {
             st.prepared_next = None;
             st.cancelled_prepared = None;
             st.staging_for_gen = None;
+            st.stage_token = st.stage_token.wrapping_add(1);
             let dur = {
                 let d = self.audio.duration_secs();
                 if d > 0.5 && resume.is_some() {
@@ -1906,6 +1963,7 @@ impl PlayerController {
             (track, gen, resume, dur)
         };
 
+        self.loaded_generation.store(0, Ordering::Relaxed);
         self.has_loaded_source.store(false, Ordering::Relaxed);
         self.want_playing.store(true, Ordering::Relaxed);
         self.audio.send(AudioCommand::Stop);
@@ -1951,6 +2009,7 @@ impl PlayerController {
                             .and_then(|(vid, pos)| (vid == track.video_id).then_some(pos))
                             .or(resume_secs)
                     };
+                    me.loaded_generation.store(gen, Ordering::Relaxed);
                     me.has_loaded_source.store(true, Ordering::Relaxed);
                     me.audio.send(AudioCommand::LoadAndPlay {
                         stream_url: stream.url,
@@ -2001,6 +2060,7 @@ impl PlayerController {
                             .and_then(|(vid, pos)| (vid == track.video_id).then_some(pos))
                             .or(resume_secs)
                     };
+                    me.loaded_generation.store(gen, Ordering::Relaxed);
                     me.has_loaded_source.store(true, Ordering::Relaxed);
                     me.audio.send(AudioCommand::LoadAndPlayHybrid {
                         head_bytes,

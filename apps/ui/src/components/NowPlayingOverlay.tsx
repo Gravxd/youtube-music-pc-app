@@ -18,14 +18,15 @@ import {
   VolumeX,
 } from "lucide-react";
 import { api } from "../api";
-import type { LyricsResult, PlayerSnapshot, Route } from "../types";
+import type { LikeStatus, LyricsResult, PlayerSnapshot, Route } from "../types";
 import { formatArtists, formatDuration } from "../types";
+import { positionStore, usePlaybackPosition } from "../positionStore";
 import { Artwork, thumb } from "./HomeView";
 import { VolumeSlider } from "./PlayerBar";
-import { usePlaybackPosition } from "../utils/usePlaybackPosition";
 
 interface NowPlayingOverlayProps {
   snapshot: PlayerSnapshot;
+  likeOverride?: LikeStatus;
   onClose: () => void;
   onTogglePlay: () => void;
   onNext: () => void;
@@ -42,6 +43,7 @@ interface NowPlayingOverlayProps {
 
 export function NowPlayingOverlay({
   snapshot,
+  likeOverride,
   onClose,
   onTogglePlay,
   onNext,
@@ -55,9 +57,11 @@ export function NowPlayingOverlay({
   onDislike,
   onNavigate,
 }: NowPlayingOverlayProps) {
+  const pos = usePlaybackPosition();
   const [lyrics, setLyrics] = useState<LyricsResult | null>(null);
   const [lyricsLoading, setLyricsLoading] = useState(false);
   const [scrubPos, setScrubPos] = useState<number | null>(null);
+  const [livePosSecs, setLivePosSecs] = useState(() => positionStore.getInterpolatedSecs());
   const scrubTrackRef = useRef<HTMLDivElement>(null);
   const scrubPosRef = useRef<number | null>(null);
   const draggingScrubRef = useRef(false);
@@ -65,8 +69,34 @@ export function NowPlayingOverlay({
 
   const track = snapshot.current_track;
   const vid = track?.video_id ?? null;
-  const { position: livePosSecs, duration } = usePlaybackPosition(snapshot, 16);
+  const duration = Math.max(pos.durationSecs || snapshot.duration_secs || track?.duration_secs || 0, 0);
   const displayPos = scrubPos ?? livePosSecs;
+
+  // Clear in-progress scrub on track switch
+  useEffect(() => {
+    draggingScrubRef.current = false;
+    scrubPosRef.current = null;
+    setScrubPos(null);
+  }, [vid]);
+
+  // 60fps clock while playing using shared positionStore (inherits optimistic seek & pre-seek rejection)
+  useEffect(() => {
+    setLivePosSecs(positionStore.getInterpolatedSecs());
+    if (!pos.isPlaying) return;
+    let rafId = 0;
+    const step = () => {
+      setLivePosSecs(positionStore.getInterpolatedSecs());
+      rafId = requestAnimationFrame(step);
+    };
+    rafId = requestAnimationFrame(step);
+    return () => cancelAnimationFrame(rafId);
+  }, [pos.isPlaying, vid]);
+
+  useEffect(() => {
+    if (!pos.isPlaying) {
+      setLivePosSecs(pos.positionSecs);
+    }
+  }, [pos.positionSecs, pos.isPlaying]);
 
   // Escape exits full-screen Now Playing
   useEffect(() => {
@@ -131,8 +161,9 @@ export function NowPlayingOverlay({
     });
   }, [activeLineIdx]);
 
-  const isLiked = track?.like_status === "liked";
-  const isDisliked = track?.like_status === "disliked";
+  const effectiveLike = likeOverride ?? track?.like_status ?? "indifferent";
+  const isLiked = effectiveLike === "liked";
+  const isDisliked = effectiveLike === "disliked";
   const VolIcon =
     snapshot.muted || snapshot.volume === 0
       ? VolumeX

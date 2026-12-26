@@ -397,9 +397,10 @@ async fn start_google_login(app: AppHandle) -> Result<(), String> {
 
 async fn fetch_and_cache_account_info(app: &AppHandle) -> Result<AccountInfo, String> {
     let client = build_innertube()?;
+    let mut fetch_err: Option<String> = None;
     if client.is_authenticated() {
-        if let Ok(info) = client.get_account_info().await {
-            if info.signed_in {
+        match client.get_account_info().await {
+            Ok(info) if info.signed_in => {
                 if let Ok(db) = AppDb::open() {
                     if let Ok(raw) = serde_json::to_string(&info) {
                         let _ = db.set_cache_json("account:info", &raw);
@@ -407,9 +408,15 @@ async fn fetch_and_cache_account_info(app: &AppHandle) -> Result<AccountInfo, St
                 }
                 return Ok(info);
             }
+            Ok(_) => {
+                // Server explicitly indicated session cookies expired; attempt silent refresh below
+            }
+            Err(e) => {
+                fetch_err = Some(e.to_string());
+            }
         }
     }
-    // If cookies rotated/expired while app was closed, silently refresh from isolated auth_profile
+    // If cookies rotated/expired (or returned 401/403), silently refresh from isolated auth_profile
     if let Ok(refreshed) = auth_window::silent_refresh_cookies(app).await {
         if refreshed.signed_in {
             if let Ok(db) = AppDb::open() {
@@ -418,6 +425,14 @@ async fn fetch_and_cache_account_info(app: &AppHandle) -> Result<AccountInfo, St
                 }
             }
             return Ok(refreshed);
+        }
+    }
+    if let Some(err) = fetch_err {
+        // Offline / transient network errors should not mark a cached session as signed out;
+        // explicit HTTP 401/403 rejections that persist after refresh are treated as signed out.
+        let is_auth_rejection = err.contains("HTTP 401") || err.contains("HTTP 403");
+        if !is_auth_rejection {
+            return Err(err);
         }
     }
     Ok(AccountInfo::default())

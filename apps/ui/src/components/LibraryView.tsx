@@ -141,7 +141,7 @@ function LikedTab(props: TabProps) {
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center gap-2">
-        <button onClick={() => onPlayTrack(tracks[0], tracks, 0)} className={btnPrimary}>
+        <button onClick={() => onPlayTrack(tracks[0], tracks, 0, false)} className={btnPrimary}>
           <Play className="w-3.5 h-3.5" fill="currentColor" />
           Play all
         </button>
@@ -223,7 +223,7 @@ export function LibraryView({
   onRefreshPlaylists: () => void;
   onOpenImport?: () => void;
   onNavigate: (r: Route) => void;
-  onPlayTrack: (track: Track, context?: Track[], startIndex?: number) => void;
+  onPlayTrack: (track: Track, context?: Track[], startIndex?: number, shuffle?: boolean) => void;
   onOpenContextMenu: (e: React.MouseEvent, track: Track) => void;
   onSignIn: () => void;
   onNotify: (msg: string) => void;

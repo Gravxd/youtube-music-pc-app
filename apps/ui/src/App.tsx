@@ -488,7 +488,12 @@ export default function App() {
       resyncInFlightRef.current = true;
       api
         .getPlayerSnapshot()
-        .then(applySnapshot)
+        .then((snap) => {
+          // Ignore transient offline fallback snapshots on focus/tick resyncs; SSE reports real disconnects
+          if (snap.daemon_running) {
+            applySnapshot(snap);
+          }
+        })
         .catch(() => {})
         .finally(() => {
           resyncInFlightRef.current = false;
@@ -765,12 +770,13 @@ export default function App() {
   );
 
   const handlePlayTrack = useCallback(
-    (track: Track, context?: Track[], startIndex?: number) => {
+    (track: Track, context?: Track[], startIndex?: number, shuffle?: boolean) => {
       void sendCmd({
         type: "play_track",
         track,
         context_tracks: context,
         start_index: startIndex,
+        shuffle,
       });
     },
     [sendCmd]
@@ -1184,6 +1190,7 @@ export default function App() {
         {nowPlayingOpen && (
           <NowPlayingOverlay
             snapshot={snapshot}
+            likeOverride={currentVideoId ? likeOverrides[currentVideoId] : undefined}
             onClose={() => setNowPlayingOpen(false)}
             onTogglePlay={handleTogglePlay}
             onNext={handleNext}

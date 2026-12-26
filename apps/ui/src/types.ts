@@ -384,7 +384,13 @@ export type UpdateState =
   | { state: "error"; message: string };
 
 export type DaemonCommand =
-  | { type: "play_track"; track: Track; context_tracks?: Track[]; start_index?: number }
+  | {
+      type: "play_track";
+      track: Track;
+      context_tracks?: Track[];
+      start_index?: number;
+      shuffle?: boolean;
+    }
   | { type: "play_queue_index"; index: number }
   | { type: "play_playlist"; playlist_id: string; shuffle?: boolean }
   | { type: "start_radio"; track: Track }

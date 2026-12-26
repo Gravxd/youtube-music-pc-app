@@ -41,7 +41,7 @@ export interface PlaybackProps {
   currentVideoId: string | null;
   isPlaying: boolean;
   onNavigate: (r: Route) => void;
-  onPlayTrack: (track: Track, context?: Track[], startIndex?: number) => void;
+  onPlayTrack: (track: Track, context?: Track[], startIndex?: number, shuffle?: boolean) => void;
   onOpenContextMenu: (e: React.MouseEvent, track: Track) => void;
 }
 

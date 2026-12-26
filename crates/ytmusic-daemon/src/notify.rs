@@ -9,7 +9,12 @@ pub fn spawn_notifications(controller: Arc<PlayerController>) {
         let mut rx = controller.subscribe();
         let mut last_notified_vid: Option<String> = None;
 
-        while let Ok(snap) = rx.recv().await {
+        loop {
+            let snap = match rx.recv().await {
+                Ok(s) => s,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => controller.snapshot(),
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            };
             let cfg = controller.config();
             if !cfg.now_playing_notifications {
                 last_notified_vid = snap.current_track.map(|t| t.video_id);

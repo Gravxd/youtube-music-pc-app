@@ -41,6 +41,8 @@ pub enum DaemonCommand {
         context_tracks: Option<Vec<Track>>,
         #[serde(default)]
         start_index: Option<usize>,
+        #[serde(default)]
+        shuffle: Option<bool>,
     },
     PlayQueueIndex {
         index: usize,

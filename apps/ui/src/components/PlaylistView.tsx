@@ -371,7 +371,7 @@ export function TrackTable({
   likeOverrides?: Record<string, LikeStatus>;
   onLikeChanged?: (videoId: string, status: LikeStatus) => void;
   onNavigate: (r: Route) => void;
-  onPlayTrack: (track: Track, context?: Track[], startIndex?: number) => void;
+  onPlayTrack: (track: Track, context?: Track[], startIndex?: number, shuffle?: boolean) => void;
   onOpenContextMenu: (e: React.MouseEvent, track: Track, playlistId?: string) => void;
   onNotify: (msg: string) => void;
 }) {
@@ -829,7 +829,7 @@ export function PlaylistView({
   onLikeChanged?: (videoId: string, status: LikeStatus) => void;
   removedTrackEvent?: { playlistId: string; setVideoId: string; seq: number } | null;
   onNavigate: (r: Route) => void;
-  onPlayTrack: (track: Track, context?: Track[], startIndex?: number) => void;
+  onPlayTrack: (track: Track, context?: Track[], startIndex?: number, shuffle?: boolean) => void;
   onOpenContextMenu: (e: React.MouseEvent, track: Track, playlistId?: string) => void;
   onNotify: (msg: string) => void;
   onPlaylistsChanged: () => void;
@@ -1075,7 +1075,24 @@ export function PlaylistView({
           )}
           <div className="mt-4 flex flex-wrap items-center gap-2">
             <button
-              onClick={() => onPlayTrack(sortedTracks[0], sortedTracks, 0)}
+              onClick={() => {
+                if (
+                  sort.field === "default" &&
+                  sort.dir === "asc" &&
+                  !filter.trim() &&
+                  continuation
+                ) {
+                  api
+                    .sendCommand({
+                      type: "play_playlist",
+                      playlist_id: detail.browse_id,
+                      shuffle: false,
+                    })
+                    .catch((err: unknown) => onNotify(String(err)));
+                } else {
+                  onPlayTrack(sortedTracks[0], sortedTracks, 0, false);
+                }
+              }}
               disabled={sortedTracks.length === 0}
               className={btnPrimary}
             >
